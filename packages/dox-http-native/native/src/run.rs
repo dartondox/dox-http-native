@@ -3233,13 +3233,22 @@ impl Native {
 
     /// The isolate is gone and did not stop the server (eg. an uncaught
     /// error). Close the sockets: the port is free, and new clients get
-    /// "connection refused" and not a wait.
+    /// "connection refused" and not a wait. A dead isolate never calls
+    /// `dox_unbind`, so this also gives back the reference of the handle:
+    /// when the helper ends, the server is freed (the poll file, the
+    /// write buffers).
     fn gone(&self, mut core: MutexGuard<'_, Core>) {
         self.stopped.store(true, Ordering::Release);
         core.stopped = true;
         core.close_listener();
         core.conns.clear();
         core.zip = None; // ends the gzip thread
+        drop(core);
+        // SAFETY: the handle is the `Arc::into_raw` of `dox_bind`, and only
+        // `dox_unbind` would drop it. Dart unbinds before it closes the
+        // port, so a post fails only when the isolate is dead: no unbind
+        // can come any more. The helper still holds its own reference.
+        unsafe { Arc::decrement_strong_count(self as *const Native) };
     }
 
     /// The idle helper: watches the poll file while Dart is idle. Also
@@ -3576,6 +3585,39 @@ pub unsafe extern "C" fn dox_unbind(handle: i64) {
 pub extern "C" fn dox_alloc(size: i64) -> *mut c_void {
     let b: Box<[u8]> = vec![0u8; size.max(1) as usize].into_boxed_slice();
     Box::into_raw(b) as *mut u8 as *mut c_void
+}
+
+/// The bytes before the memory of `dox_alloc_mem`: they keep its size.
+const MEM_HEAD: usize = 16;
+
+/// Native memory like `dox_alloc` that `dox_free_mem` frees with no size,
+/// so a Dart `NativeFinalizer` can free it when the isolate dies.
+#[unsafe(no_mangle)]
+pub extern "C" fn dox_alloc_mem(size: i64) -> *mut c_void {
+    let n = size.max(1) as usize;
+    let b: Box<[u8]> = vec![0u8; n + MEM_HEAD].into_boxed_slice();
+    let p = Box::into_raw(b) as *mut u8;
+    unsafe {
+        (p as *mut usize).write_unaligned(n);
+        p.add(MEM_HEAD) as *mut c_void
+    }
+}
+
+/// Frees memory from `dox_alloc_mem`. Null does nothing.
+///
+/// # Safety
+/// `ptr` must come from one `dox_alloc_mem` call, freed only once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dox_free_mem(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let p = (ptr as *mut u8).sub(MEM_HEAD);
+        let n = (p as *const usize).read_unaligned();
+        let slice = std::ptr::slice_from_raw_parts_mut(p, n + MEM_HEAD);
+        drop(Box::from_raw(slice));
+    }
 }
 
 /// Frees memory from `dox_alloc`.

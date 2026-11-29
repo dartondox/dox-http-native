@@ -117,6 +117,15 @@ external Pointer<Uint8> doxAlloc(int size);
 @Native<Void Function(Pointer<Uint8>, Int64)>(symbol: 'dox_free', isLeaf: true)
 external void doxFree(Pointer<Uint8> ptr, int size);
 
+/// Native memory that [doxFreeMem] frees with no size (see `_Mem` in
+/// server.dart).
+@Native<Pointer<Uint8> Function(Int64)>(symbol: 'dox_alloc_mem', isLeaf: true)
+external Pointer<Uint8> doxAllocMem(int size);
+
+/// Frees memory from [doxAllocMem]. Also a `NativeFinalizer`.
+@Native<Void Function(Pointer<Void>)>(symbol: 'dox_free_mem', isLeaf: true)
+external void doxFreeMem(Pointer<Void> ptr);
+
 /// Frees an external body (the finalizer of its typed list).
 @Native<Void Function(Pointer<Void>)>(symbol: 'dox_free_body', isLeaf: true)
 external void doxFreeBody(Pointer<Void> token);

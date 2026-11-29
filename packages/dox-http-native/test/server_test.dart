@@ -427,6 +427,21 @@ void dies(SendPort ready) async {
   ready.send(server.port);
 }
 
+/// A server that never closes. Sends its port to [ready], then the
+/// isolate is killed from outside.
+void listensForever(SendPort ready) async {
+  NativeHttpServer server = await NativeHttpServer.bind(
+    0,
+    address: '127.0.0.1',
+  );
+  server.listen((HttpRequest req) => req.response.close());
+  ready.send(server.port);
+}
+
+/// the open file descriptors of this process
+int openFiles() =>
+    Directory(Platform.isLinux ? '/proc/self/fd' : '/dev/fd').listSync().length;
+
 /// 300 small numbered parts, each made after a microtask
 Stream<List<int>> manyParts() async* {
   for (int i = 0; i < 300; i++) {
@@ -1744,6 +1759,34 @@ void main() {
       }
     }
     expect(refused, isA<SocketException>());
+  });
+
+  test('a killed isolate gives back the files of its server', () async {
+    int before = openFiles();
+    for (int i = 0; i < 30; i++) {
+      ReceivePort ready = ReceivePort();
+      ReceivePort exit = ReceivePort();
+      Isolate isolate = await Isolate.spawn(
+        listensForever,
+        ready.sendPort,
+        onExit: exit.sendPort,
+      );
+      int port = await ready.first as int;
+      // an open connection at the kill: the core frees it too
+      Socket open = await Socket.connect('127.0.0.1', port);
+      isolate.kill(priority: Isolate.immediate);
+      await exit.first;
+      open.destroy();
+    }
+    // The idle helper sees a dead isolate within 100 ms (PROBE). Other
+    // test files of this process open files at the same time, so the
+    // check has room for them: before the fix 30 servers kept 60 or more.
+    int after = openFiles();
+    for (int i = 0; i < 60 && after > before + 20; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      after = openFiles();
+    }
+    expect(after, lessThanOrEqualTo(before + 20), reason: '$before -> $after');
   });
 
   test('many isolates on one port share the connections', () async {

@@ -415,8 +415,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (_handle != 0) {
       doxUnbind(_handle);
       _handle = 0;
-      doxFree(_outPtr, _out.length);
-      doxFree(_inPtr, _inList.length);
+      _outMem.free();
+      _inMem.free();
       _receive.close();
       // not awaited: with no listener the close future never completes
       unawaited(_requests.close());
@@ -642,8 +642,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
 
   // native memory: `dox_run` is not a leaf call, so it can not take
   // bytes of the Dart heap
-  Pointer<Uint8> _outPtr = doxAlloc(1 << 16);
-  late Uint8List _out = _outPtr.asTypedList(1 << 16);
+  _Mem _outMem = _Mem(1 << 16);
+  late Pointer<Uint8> _outPtr = _outMem.ptr;
+  late Uint8List _out = _outMem.list;
   late ByteData _outData = ByteData.sublistView(_out);
   int _len = 0;
 
@@ -657,8 +658,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// one grows the buffer, see [_pump].
   static const int _inSize = 1 << 17;
 
-  Pointer<Uint8> _inPtr = doxAlloc(_inSize);
-  late Uint8List _inList = _inPtr.asTypedList(_inSize);
+  _Mem _inMem = _Mem(_inSize);
+  late Pointer<Uint8> _inPtr = _inMem.ptr;
+  late Uint8List _inList = _inMem.list;
 
   /// requests given to the app and not answered yet
   int _open = 0;
@@ -695,10 +697,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     while (size < need) {
       size *= 2;
     }
-    Pointer<Uint8> ptr = doxAlloc(size);
-    Uint8List grown = ptr.asTypedList(size)..setRange(0, _len, _out);
-    doxFree(_outPtr, _out.length);
-    _outPtr = ptr;
+    _Mem mem = _Mem(size);
+    Uint8List grown = mem.list..setRange(0, _len, _out);
+    _outMem.free();
+    _outMem = mem;
+    _outPtr = mem.ptr;
     _out = grown;
     _outData = ByteData.sublistView(grown);
   }
@@ -1130,20 +1133,22 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     // small again after a batch that used less than a quarter of it.
     if (_out.length > 1 << 20 && used * 4 < _out.length) {
       // do not keep a big body buffer forever
-      doxFree(_outPtr, _out.length);
-      _outPtr = doxAlloc(1 << 16);
-      _out = _outPtr.asTypedList(1 << 16);
+      _outMem.free();
+      _outMem = _Mem(1 << 16);
+      _outPtr = _outMem.ptr;
+      _out = _outMem.list;
       _outData = ByteData.sublistView(_out);
     }
     while (n < 0) {
       // one request is bigger than the buffer
-      doxFree(_inPtr, _inList.length);
       int size = _inList.length * 2;
       while (size < -n) {
         size *= 2;
       }
-      _inPtr = doxAlloc(size);
-      _inList = _inPtr.asTypedList(size);
+      _inMem.free();
+      _inMem = _Mem(size);
+      _inPtr = _inMem.ptr;
+      _inList = _inMem.list;
       n = doxRun(_handle, _outPtr, 0, _inPtr, size, 0);
     }
     if (n == 0) {
@@ -1156,9 +1161,32 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     _onBatch(_inList.sublist(0, n));
     if (_inList.length > 1 << 20) {
       // do not keep a big buffer forever
-      doxFree(_inPtr, _inList.length);
-      _inPtr = doxAlloc(_inSize);
-      _inList = _inPtr.asTypedList(_inSize);
+      _inMem.free();
+      _inMem = _Mem(_inSize);
+      _inPtr = _inMem.ptr;
+      _inList = _inMem.list;
     }
   }
+}
+
+/// A native buffer of the server (`dox_run` is not a leaf call, so it can
+/// not take bytes of the Dart heap). [free] gives it back. When the
+/// isolate dies without a close, the Dart VM frees it with the finalizer.
+final class _Mem implements Finalizable {
+  _Mem(this.size) : ptr = doxAllocMem(size) {
+    _finalizer.attach(this, ptr.cast(), detach: this, externalSize: size);
+  }
+
+  final int size;
+  final Pointer<Uint8> ptr;
+  late final Uint8List list = ptr.asTypedList(size);
+
+  void free() {
+    _finalizer.detach(this);
+    doxFreeMem(ptr.cast());
+  }
+
+  static final NativeFinalizer _finalizer = NativeFinalizer(
+    Native.addressOf<NativeFinalizerFunction>(doxFreeMem),
+  );
 }
