@@ -3001,3 +3001,20 @@ fn answers_in_and_out_of_order_stay_in_order() {
     let want: Vec<String> = (0..10).map(|i| format!("/{i}")).collect();
     assert_eq!(bodies, want);
 }
+
+/// `dox_alloc_mem` gives zeroed, writable memory of the size, and
+/// `dox_free_mem` frees it with no size (the Dart finalizer). Null does
+/// nothing.
+#[test]
+fn alloc_mem_round_trip() {
+    for size in [0i64, 1, 15, 16, 17, 1 << 16, (1 << 17) + 3] {
+        let p = dox_alloc_mem(size) as *mut u8;
+        assert!(!p.is_null());
+        let n = size.max(1) as usize;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(p, n) };
+        assert!(bytes.iter().all(|b| *b == 0));
+        bytes.fill(0xAB);
+        unsafe { dox_free_mem(p as *mut c_void) };
+    }
+    unsafe { dox_free_mem(std::ptr::null_mut()) };
+}
