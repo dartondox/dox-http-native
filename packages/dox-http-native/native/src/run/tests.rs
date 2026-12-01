@@ -3876,61 +3876,164 @@ fn file_ends_are_not_starved_by_new_requests() {
     assert!(most <= 200, "{most} file answers had no end record");
 }
 
-/// Many fast downloads together read at most FILE_CALL (and one part) of
-/// file bytes in one call. All files still come whole.
+/// 48 downloads that never end, to clients that read fast. Each one that
+/// waits for its next turn (`Conn::again`) moves in the very next call, and
+/// by at most its share. A plain HTTP/2 answer does not wait for them.
 #[test]
-fn file_bytes_per_call_are_bounded_for_all_connections() {
-    let data = test_file("call.bin", 2 << 20);
+fn endless_downloads_all_move_in_each_call() {
+    use crate::h2::frame;
+    const FILES: usize = 48;
+    const PLAIN: usize = 300_000;
+    let huge = std::fs::File::create(file_dir().join("huge.bin")).unwrap();
+    huge.set_len(1 << 40).unwrap(); // sparse
     let (mut core, port) = new_core(limits());
     let mut inb = vec![0u8; 1 << 18];
-    let mut socks: Vec<StdStream> = (0..6).map(|_| connect(port)).collect();
+    let mut socks: Vec<StdStream> = (0..FILES).map(|_| connect(port)).collect();
     for s in &mut socks {
         s.write_all(b"GET /x HTTP/1.1\r\n\r\n").unwrap();
     }
-    let reqs = collect(&mut core, &mut inb, 6);
-    assert_eq!(reqs.len(), 6);
-    // big socket buffers: each connection could take its whole share
+    let reqs = collect(&mut core, &mut inb, FILES);
+    // big socket buffers: each connection can take its whole share
     for (_, c) in core.conns.iter() {
         let _ = socket2::SockRef::from(&c.sock).set_send_buffer_size(4 << 20);
     }
-    for s in &socks {
-        let _ = socket2::SockRef::from(s).set_recv_buffer_size(4 << 20);
+    for mut s in socks {
+        let _ = socket2::SockRef::from(&s).set_recv_buffer_size(4 << 20);
+        std::thread::spawn(move || {
+            let mut b = vec![0u8; 1 << 18];
+            while matches!(s.read(&mut b), Ok(k) if k > 0) {}
+        });
     }
-    let readers: Vec<_> = socks
-        .into_iter()
-        .map(|mut s| std::thread::spawn(move || read_answer(&mut s, true).1))
-        .collect();
     let mut out = Vec::new();
     for r in &reqs {
-        ans(
-            &mut out,
-            r.id,
-            200,
-            11,
-            b"",
-            &file_body(r.id, 0, 2 << 20, "call.bin"),
-        );
+        let body = file_body(r.id, 0, 1 << 40, "huge.bin");
+        ans(&mut out, r.id, 200, 11, b"", &body);
     }
-    // the file bytes each connection read so far (a closed one is gone)
-    let read = |core: &Core| -> HashMap<usize, u64> {
-        core.conns.iter().map(|(i, c)| (i, c.file_read)).collect()
-    };
-    let mut before = HashMap::new();
-    let mut first = true;
-    while first || !readers.iter().all(|r| r.is_finished()) {
-        core.run(if first { &out } else { &[] }, &mut inb, 0)
-            .unwrap();
-        first = false;
-        let now = read(&core);
-        let call: u64 = now
+    // the client of the plain answer
+    let mut v = connect(port);
+    let plain = std::thread::spawn(move || {
+        let mut q = PREFACE.to_vec();
+        frame::write(&mut q, frame::SETTINGS, 0, 0, b"");
+        v.write_all(&q).unwrap();
+        h2_get(&mut v, 1, "GET", "/v");
+        let (mut b, mut got) = (vec![0u8; 1 << 16], 0);
+        while got < PLAIN {
+            let k = v.read(&mut b).unwrap();
+            assert!(k > 0, "closed after {got}");
+            got += k;
+            let mut m = Vec::new();
+            frame::write_window(&mut m, 0, k as u32);
+            frame::write_window(&mut m, 1, k as u32);
+            v.write_all(&m).unwrap();
+        }
+    });
+    let (mut plain_conn, mut most, mut full) = (None, 0, 0);
+    let end = Instant::now() + Duration::from_secs(20);
+    while (!plain.is_finished() || full < 20) && Instant::now() < end {
+        let before: Vec<(usize, u64, bool)> = core
+            .conns
             .iter()
-            .map(|(i, &v)| v - before.get(i).copied().unwrap_or(0))
-            .sum();
-        assert!(call <= FILE_CALL + FILE_CHUNK as u64, "{call}");
-        before = now;
+            .map(|(i, c)| (i, c.file_read, c.again))
+            .collect();
+        let n = core.run(&out, &mut inb, 0).unwrap();
+        out.clear();
+        for r in records(&inb[..n]) {
+            if r.kind() == 0 {
+                plain_conn = Some((r.id >> 32) as usize);
+                ans(&mut out, r.id, 200, 0, b"", &vec![b'x'; PLAIN]);
+            }
+        }
+        for &(i, read, again) in &before {
+            let Some(c) = core.conns.get_mut(i) else {
+                continue;
+            };
+            let k = c.file_read - read;
+            assert!(!again || k > 0, "connection {i} waited, and got no turn");
+            assert!(k <= FILE_TURN + FILE_CHUNK as u64, "{k}");
+            assert!(plain_conn != Some(i) || !c.again, "a plain answer waits");
+        }
+        let waited = before.iter().filter(|b| b.2).count();
+        most = most.max(waited);
+        full += usize::from(waited > 4);
+        // the sockets drain, so many connections are ready at once
+        std::thread::sleep(Duration::from_millis(2));
     }
-    for r in readers {
-        assert!(r.join().unwrap() == data);
+    assert!(full >= 20, "{full} calls with many waiting, {most} at most");
+    plain.join().unwrap();
+}
+
+/// Under a load that fills `inb`, messages and requests of any size (also
+/// bigger than all of `inb`) go out: of both, some in each two calls. The
+/// buffer grows only to what one record needs.
+#[test]
+fn big_messages_and_big_requests_do_not_starve_each_other() {
+    // (message bytes, bytes of the request target, a message in each call)
+    for (len, target, flood) in [
+        (900, 1, false),
+        (1100, 1, false),
+        (1900, 1, false),
+        (2004, 1, false),
+        (3000, 1, false),
+        (900, 1100, true),
+        (1900, 500, true),
+        (3000, 1900, true),
+    ] {
+        let (mut core, port) = new_core(limits());
+        let mut inb = vec![0u8; 2048];
+        for _ in 0..20 {
+            let mut s = connect(port);
+            let mut r = s.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let mut b = vec![0u8; 1 << 16];
+                while matches!(r.read(&mut b), Ok(k) if k > 0) {}
+            });
+            std::thread::spawn(move || {
+                let q = format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(target)).repeat(100);
+                while s.write_all(q.as_bytes()).is_ok() {}
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let (mut msgs, mut reqs, mut out) = (0, 0, Vec::new());
+        let (mut no_msg, mut no_req) = (0, 0);
+        for i in 0..300 {
+            if flood || i == 20 {
+                core.msgs.ws(7, WS_BINARY, 0, &vec![1u8; len]);
+            }
+            if i > 20 {
+                core.msgs.push(9, STREAM_GONE, 1, b"");
+            }
+            let waits = !core.msgs.buf.is_empty();
+            let mut got = core.run(&out, &mut inb, 0);
+            out.clear();
+            while let Err(size) = got {
+                assert!(size > inb.len(), "{len}: no endless growth");
+                inb = vec![0u8; size.max(inb.len() * 2)]; // like Dart
+                got = core.run(&[], &mut inb, 0);
+            }
+            let recs = records(&inb[..got.unwrap()]);
+            let moved = recs.iter().any(|r| r.kind() != 0);
+            no_msg = if waits && !moved { no_msg + 1 } else { 0 };
+            assert!(no_msg < 2, "{len}, {target}: messages starve in call {i}");
+            let asked = recs.iter().any(|r| r.kind() == 0);
+            no_req = if asked || core.ready.is_empty() {
+                0
+            } else {
+                no_req + 1
+            };
+            assert!(no_req < 2, "{len}, {target}: requests starve in call {i}");
+            for r in recs {
+                match r.kind() {
+                    0 => reqs += 1,
+                    WS_BINARY => msgs += 1,
+                    _ => {}
+                }
+                app(&r, &mut out);
+            }
+        }
+        let want = if flood { 100 } else { 1 };
+        assert!(msgs >= want, "{len}, {target}: {msgs} messages came");
+        assert!(reqs >= 100, "{len}, {target}: {reqs} requests came");
+        assert!(inb.len() <= 4096, "{len}, {target}: {}", inb.len());
     }
 }
 

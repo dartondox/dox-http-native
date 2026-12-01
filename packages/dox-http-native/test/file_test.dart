@@ -13,6 +13,11 @@ late Directory dir;
 /// 3 MB that differ from one another, so a part at the wrong place shows
 late Uint8List big;
 
+/// bytes of `wide.bin`: more than the socket buffers of both sides hold
+/// (on Linux some 3 MB at once, 10 MB at most), so a file to a client that
+/// does not read stays unsent
+const int wide = 32 << 20;
+
 /// how each [NativeResponse.addFile] ended: 'sent' or the error type
 final List<String> ends = <String>[];
 
@@ -161,6 +166,9 @@ void main() {
       for (int i = 0; i < 3000000; i++) (i * 2654435761) >> 24 & 0xff,
     ]);
     File('${dir.path}/big.bin').writeAsBytesSync(big);
+    File('${dir.path}/wide.bin').openSync(mode: FileMode.write)
+      ..truncateSync(wide)
+      ..closeSync();
     File('${dir.path}/small.txt').writeAsStringSync('hello file ' * 300);
     File('${dir.path}/short.bin').writeAsBytesSync(big.sublist(0, 100000));
     server = await NativeHttpServer.bind(0, address: '127.0.0.1', http2: true);
@@ -287,7 +295,7 @@ void main() {
 
   test('a client that leaves mid-file fails the Future', () async {
     Socket s = await Socket.connect('127.0.0.1', server.port);
-    s.write('GET /file?name=big.bin&length=3000000 HTTP/1.1\r\n\r\n');
+    s.write('GET /file?name=wide.bin&length=$wide HTTP/1.1\r\n\r\n');
     StreamIterator<List<int>> input = StreamIterator<List<int>>(s);
     await input.moveNext();
     s.destroy();
@@ -423,8 +431,8 @@ void main() {
     );
     other.listen(handle);
     Socket s = await Socket.connect('127.0.0.1', other.port);
-    // a 3 MB file to a client that does not read: it waits mid-file
-    s.write('GET /file?name=big.bin&length=3000000 HTTP/1.1\r\n\r\n');
+    // a big file to a client that does not read: it waits mid-file
+    s.write('GET /file?name=wide.bin&length=$wide HTTP/1.1\r\n\r\n');
     StreamIterator<List<int>> input = StreamIterator<List<int>>(s);
     await input.moveNext();
     await other.close(force: true);
@@ -436,17 +444,19 @@ void main() {
   test('a request whose file still goes out is not answered yet', () async {
     held.clear();
     Socket s = await Socket.connect('127.0.0.1', server.port);
-    // a 3 MB file to a client that does not read yet
-    s.write('GET /held?name=big.bin&length=3000000 HTTP/1.1\r\n\r\n');
+    // a big file to a client that does not read yet
+    s.write('GET /held?name=wide.bin&length=$wide HTTP/1.1\r\n\r\n');
     StreamIterator<List<int>> input = StreamIterator<List<int>>(s);
     await input.moveNext();
     await Future<void>.delayed(const Duration(milliseconds: 100));
     // the batch is over: the request is detached, not answered
     expect(held.single.response.isClosed, isTrue);
     expect(held.single.isAnswered, isFalse);
-    List<int> rest = List<int>.of(input.current);
-    (String, List<int>) got = await readAnswer(input, rest);
-    expect(got.$2, big);
+    int got = input.current.length - _find(input.current) - 4;
+    while (got < wide && await input.moveNext()) {
+      got += input.current.length;
+    }
+    expect(got, wide);
     await endsReach(1);
     expect(held.single.isAnswered, isTrue);
     await input.cancel();

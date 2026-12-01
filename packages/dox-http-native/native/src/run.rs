@@ -151,10 +151,6 @@ const HANDSHAKES_PER_CALL: usize = 16;
 /// until its end. Past it, the connection goes on in the next `dox_run`
 /// call (see `Core::again`), after the others had their turn.
 const FILE_TURN: u64 = 1 << 20;
-/// Most file bytes all connections together read in one `dox_run` call,
-/// so many fast downloads do not hold back the new requests either. The
-/// connections past it go on in the next call, in order (`Core::again`).
-const FILE_CALL: u64 = 4 << 20;
 /// A file answer with gzip is read whole (Dart asks for it only below
 /// 64 KiB, see `NativeResponse.addFile`). A bigger one gets 404.
 const ZIP_FILE_MAX: u64 = 1 << 20;
@@ -1896,8 +1892,8 @@ struct Core {
     handshakes: usize,
     /// counts the `run` calls (see [FILE_TURN])
     turn: u64,
-    /// file bytes read by all connections in this `run` (see [FILE_CALL])
-    file_call: u64,
+    /// the last `fill` carried only messages (see there)
+    had_msgs_turn: bool,
 }
 
 impl Core {
@@ -1947,7 +1943,7 @@ impl Core {
             again: Vec::new(),
             handshakes: 0,
             turn: 0,
-            file_call: 0,
+            had_msgs_turn: false,
         })
     }
 
@@ -2344,12 +2340,8 @@ impl Core {
             c.turn = self.turn;
             c.turn_read = file_read(c);
         }
-        let (read0, call0) = (file_read(c), self.file_call);
-        // this connection's share of the call, or the share of all, is used
-        let used = |c: &Conn| {
-            let now = file_read(c);
-            now - c.turn_read >= FILE_TURN || call0 + (now - read0) >= FILE_CALL
-        };
+        // this connection's share of the call is used
+        let used = |c: &Conn| file_read(c) - c.turn_read >= FILE_TURN;
         loop {
             let spent = used(c);
             if let Some(h2) = c.h2.as_mut() {
@@ -2376,7 +2368,6 @@ impl Core {
                 break;
             }
         }
-        self.file_call += file_read(c) - read0;
         // all written: the buffer goes back to the core
         self.wpool.give(&mut c.wbuf, &mut c.wpos);
         // `moved`: any socket write, also TLS records of rustls alone (eg.
@@ -3206,21 +3197,18 @@ impl Core {
             self.accept_all();
         }
         let mut n = 0;
-        // While messages wait (eg. the ends of file answers, STREAM_SENT,
-        // REQUEST_GONE), new requests take at most half of `inb`: the rest
-        // is the messages' room. Else a load that fills `inb` with new
-        // requests in each call starved them for ever, and their queue and
-        // Dart's open Futures grew without a bound. Each request makes few
-        // and small messages, so half a buffer of them each call keeps up.
-        let cap = if self.msgs.buf.is_empty() {
-            inb.len()
-        } else {
-            inb.len() / 2
-        };
+        // Requests and messages take turns: when messages were left over,
+        // the next call carries only messages, and the call after it reads
+        // again. Else a load that fills `inb` with new requests in each call
+        // starved the messages (eg. the ends of file answers) for ever, and
+        // their queue and Dart's open Futures grew without a bound. Each
+        // side gets all of `inb` in its turn, so the size of a record does
+        // not matter.
+        let only_msgs = !self.msgs.buf.is_empty() && !self.had_msgs_turn;
         // each connection gets one turn per call. One queued again in this
         // call (eg. a WebSocket with more frames) waits for the next call,
         // so Dart gets the requests of the others first.
-        let mut turns = self.ready.len();
+        let mut turns = if only_msgs { 0 } else { self.ready.len() };
         while turns > 0
             && let Some(&idx) = self.ready.front()
         {
@@ -3296,14 +3284,7 @@ impl Core {
                 continue;
             }
             let (seq, lim, date, now) = (&mut self.seq, &self.limits, &self.date.1, self.now);
-            let mut res = c.parse(idx, &mut inb[..cap.max(n)], &mut n, seq, lim, date, now);
-            if let Err(size) = res
-                && n == 0
-                && size <= inb.len()
-            {
-                // a first record bigger than the cap: it may take it all
-                res = c.parse(idx, inb, &mut n, seq, lim, date, now);
-            }
+            let res = c.parse(idx, inb, &mut n, seq, lim, date, now);
             c.give_back(&mut self.scratch, lent);
             if let Err(size) = res {
                 // stays in the queue for the next call
@@ -3321,8 +3302,7 @@ impl Core {
             }
             self.service(idx);
             if signs && let Some(t) = self.conns.get_mut(idx).and_then(|c| c.tls.as_mut()) {
-                if t.sent > sent || t.conn.wants_write() {
-                    // a flight: on the socket, or waiting for room there
+                if t.sent > sent {
                     t.flights += 1; // see `Tls::may_sign`
                 } else {
                     // no flight (eg. a partial ClientHello): it signed
@@ -3350,6 +3330,8 @@ impl Core {
         }
         inb[n..n + take].copy_from_slice(&self.msgs.buf[..take]);
         self.msgs.buf.drain(..take);
+        // only here: after an Err the same turn runs again
+        self.had_msgs_turn = only_msgs;
         Ok(n + take)
     }
 
@@ -3404,7 +3386,6 @@ impl Core {
     fn run(&mut self, out: &[u8], inb: &mut [u8], budget_us: i64) -> Result<usize, usize> {
         self.handshakes = 0;
         self.turn += 1;
-        self.file_call = 0;
         self.update_clock();
         self.take_zipped();
         if !out.is_empty() {
@@ -3412,9 +3393,8 @@ impl Core {
         }
         self.run_timers();
         self.wait(Some(Duration::ZERO));
-        // in order; past FILE_CALL they go back to the list, in order. A
-        // stale entry (the connection closed, another took its index) has
-        // no flag: no extra turn.
+        // in order. A stale entry (the connection closed, another took its
+        // index) has no flag: no extra turn.
         for idx in std::mem::take(&mut self.again) {
             if let Some(c) = self.conns.get_mut(idx)
                 && c.again

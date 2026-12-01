@@ -440,7 +440,10 @@ void listensForever(SendPort ready) async {
 
 /// the open file descriptors of this process
 int openFiles() =>
-    Directory(Platform.isLinux ? '/proc/self/fd' : '/dev/fd').listSync().length;
+    // the links are not followed: another test may close a file meanwhile
+    Directory(Platform.isLinux ? '/proc/self/fd' : '/dev/fd')
+        .listSync(followLinks: false)
+        .length;
 
 /// 300 small numbered parts, each made after a microtask
 Stream<List<int>> manyParts() async* {
