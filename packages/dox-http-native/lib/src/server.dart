@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -531,11 +532,15 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
             : Uint8List.sublistView(b, q, q + blen);
         p = q + blen;
         int kind = (flags >> 8) & 0xff;
-        if (kind == 4 || kind == 5) {
-          // a streamed body: bytes sent to the client, or the client left
-          NativeResponse? res = streams[id];
-          if (kind == 5) streams.remove(id);
-          res?.streamed(kind == 4 ? d.getUint64(q, Endian.little) : -1);
+        if (kind == 4) {
+          // a streamed body: bytes sent to the client
+          streams[id]?.streamed(d.getUint64(q, Endian.little));
+          continue;
+        }
+        if (kind == 5) {
+          // a streamed body: the client left. A file answer: its end, the
+          // port field is the code (0: the client left)
+          streams.remove(id)?.streamEnded(remotePort);
           continue;
         }
         if (kind == 6) {
@@ -779,7 +784,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   int _startRecord(int id, int status, int kind) {
     // an answer to a request (whole, WebSocket accept or streamed)
     int k = kind & 0xff;
-    if (k == 0 || k == 1 || k == 6) _open--;
+    if (k == 0 || k == 1 || k == 6 || k == 11) _open--;
     if (k == 0) _answered = true;
     _ensure(20);
     int start = _len;
@@ -881,6 +886,49 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (length >= 0 && !noBody) _lengthLine(length);
     _endRecord(start, first, id);
     return id;
+  }
+
+  /// Queues the file answer of [req] (kind 11): Rust reads [length] bytes
+  /// of the file at [path] from [start] and sends them. [res] hears the end
+  /// by its stream id (see `NativeResponse.fileEnded`).
+  ///
+  /// With [autoCompress], a file that a buffered body would gzip (more
+  /// than 256 bytes and less than [NativeResponse.streamAt], see [send])
+  /// gets gzip too, with the same lines: Rust reads it whole and gzips it
+  /// as a buffered body. So its bytes are the same as when the app adds
+  /// the file with `addStream`.
+  void sendFile(
+    NativeRequest req,
+    NativeResponse res,
+    String path,
+    int start,
+    int length,
+  ) {
+    int id = _nextStreamId++;
+    if (_handle == 0) return res.streamEnded(0);
+    streams[id] = res;
+    _varyLine = false;
+    _encodingLine = false;
+    bool zip =
+        autoCompress &&
+        length > 256 &&
+        length < NativeResponse.streamAt &&
+        _gzip(req, res);
+    int bits = zip ? 0x100 | (_compressLevel << 12) : 0;
+    int at = _startRecord(req.id, res.statusCode, 11 | bits);
+    _closeLine = false;
+    _headerLines(res);
+    if (_closeLine) {
+      _outData.setUint16(at + 10, 11 | bits | 0x200, Endian.little);
+    }
+    List<int> name = utf8.encode(path);
+    Uint8List body = Uint8List(24 + name.length);
+    ByteData.sublistView(body)
+      ..setUint64(0, id, Endian.little)
+      ..setUint64(8, start, Endian.little)
+      ..setUint64(16, length, Endian.little);
+    body.setRange(24, body.length, name);
+    _endRecord(at, body);
   }
 
   void _lengthLine(int length) {

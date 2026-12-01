@@ -33,8 +33,8 @@ use frame::{Error, Frame, Head};
 use hpack::{Decoded, Decoder, encode_field};
 use stream::{Recv, Stream, Streams};
 
-use crate::run::{MAX_HEADERS, escape_target, length_line, parse_len, write_head};
-use crate::{BODY_END, BODY_PART, MAX_HEAD, REQ_HEAD};
+use crate::run::{FileSrc, MAX_HEADERS, escape_target, length_line, parse_len, write_head};
+use crate::{BODY_END, BODY_PART, FILE_FAILED, FILE_SENT, MAX_HEAD, REQ_HEAD};
 
 /// The client preface (RFC 9113 3.4).
 pub(crate) const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -349,6 +349,9 @@ pub(crate) struct H2 {
     /// Streamed answers whose zombie ran out of time (ZOMBIE_WAIT). Dart got
     /// STREAM_GONE before: the run loop only forgets the stream id.
     pub(crate) expired_streams: Vec<u64>,
+    /// file answers that ended: (Dart's stream id, the STREAM_GONE code:
+    /// 0 the stream is gone, FILE_SENT or FILE_FAILED)
+    pub(crate) files_done: Vec<(u64, u16)>,
     /// streamed request bodies: records for Dart (request seq, kind
     /// BODY_PART or BODY_END, status, bytes), in order
     pub(crate) to_dart: Vec<(u32, u32, u16, Vec<u8>)>,
@@ -447,6 +450,7 @@ impl H2 {
             gone: Vec::new(),
             gone_streams: Vec::new(),
             expired_streams: Vec::new(),
+            files_done: Vec::new(),
             to_dart: Vec::new(),
             unsent: 0,
             unacked: 0,
@@ -506,6 +510,14 @@ impl H2 {
             .chain(self.zombies.values().filter_map(|z| z.1))
     }
 
+    /// The ids of Dart's file answers whose file is still open (for
+    /// STREAM_GONE when the connection dies).
+    pub(crate) fn files(&self) -> impl Iterator<Item = u64> + '_ {
+        self.streams
+            .values()
+            .filter_map(|s| s.rare.as_ref()?.file.as_ref().map(|f| f.sid))
+    }
+
     /// When the oldest wait for request body bytes started, if a buffered
     /// body comes (for the body timeout). A streamed body has no timeout:
     /// a gRPC stream may be quiet for long.
@@ -533,7 +545,7 @@ impl H2 {
     pub(crate) fn stall_mark(&mut self, now: Instant) {
         for id in &self.turns {
             if let Some(s) = self.streams.get_mut(id) {
-                if s.window <= 0 && s.unsent() > 0 {
+                if s.window <= 0 && s.left() > 0 {
                     s.stalled.get_or_insert(now);
                 } else {
                     s.stalled = None;
@@ -564,7 +576,7 @@ impl H2 {
         let mut dull = Vec::new();
         for (&id, s) in self.streams.iter_mut() {
             if let Some(t) = s.stalled {
-                if s.window > 0 || s.unsent() == 0 {
+                if s.window > 0 || s.left() == 0 {
                     s.stalled = None;
                 } else if t + wait <= now {
                     dull.push(id);
@@ -1352,6 +1364,11 @@ impl H2 {
             if let Some(sid) = sid {
                 self.gone_streams.push(sid);
             }
+            // a file answer that did not end: the file closes here (the
+            // stream is dropped), Dart hears the client is gone
+            if let Some(f) = s.rare.as_ref().and_then(|r| r.file.as_ref()) {
+                self.files_done.push((f.sid, 0));
+            }
         }
     }
 
@@ -1446,6 +1463,63 @@ impl H2 {
         let id = *self.seqs.get(&seq)?;
         let s = self.streams.get_mut(&id)?;
         (!s.answered).then_some((id, s))
+    }
+
+    /// True when request `seq` waits for its answer (no change, unlike
+    /// [due]).
+    pub(crate) fn waits(&self, seq: u32) -> bool {
+        !self.dead
+            && self
+                .seqs
+                .get(&seq)
+                .and_then(|id| self.streams.get(id))
+                .is_some_and(|s| !s.answered)
+    }
+
+    /// A file answer (kind 11) of request `seq`: HEADERS with the length of
+    /// `src`, then DATA read from the file when the stream has its turn
+    /// and the windows allow (see [send]). False when the stream is gone:
+    /// `src` is dropped (the file closes).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn file(
+        &mut self,
+        seq: u32,
+        status: u16,
+        lines: &[u8],
+        src: Box<FileSrc>,
+        date: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Some((id, s)) = self.due(seq) else {
+            return false;
+        };
+        s.answered = true;
+        let status = final_status(status);
+        let no_body = status == 204 || status == 304;
+        let len = src.left;
+        // HEAD keeps the length: the length a GET would have
+        let silent = no_body || s.head || len == 0;
+        let sid = src.sid;
+        if !silent {
+            s.rare().file = Some(src);
+            s.done = true;
+            s.turn = true;
+            self.turns.push_back(id);
+        }
+        self.head(
+            id,
+            status,
+            lines,
+            (!no_body).then_some(len),
+            silent,
+            date,
+            out,
+        );
+        if silent {
+            self.files_done.push((sid, FILE_SENT));
+            self.finish(out, id, false);
+        }
+        true
     }
 
     /// A gzip job starts for the answer of `seq`: keep its status and
@@ -1699,34 +1773,7 @@ impl H2 {
             body.len() as u64
         });
         let silent = no_body || head || body.is_empty();
-        // the block of `:status` and the lines: encoded again only when
-        // they change
-        if status != self.head_status || lines != &self.head_lines[..] {
-            self.cache_head(status, lines);
-        }
-        let mut block = std::mem::take(&mut self.head_buf);
-        block.clear();
-        let first = std::mem::take(&mut self.head_first_due);
-        if first {
-            // its own size updates come first: a due one is not needed
-            self.table_update = None;
-            block.extend_from_slice(&self.head_first);
-        } else {
-            block.extend_from_slice(&self.head_cached);
-        }
-        if let Some(n) = len {
-            length_field(n, &mut block);
-        }
-        date_field(date, &mut block);
-        write_block(
-            out,
-            id,
-            &block,
-            silent,
-            self.peer_frame,
-            &mut self.table_update,
-        );
-        self.head_buf = block;
+        self.head(id, status, lines, len, silent, date, out);
         if silent {
             self.finish(out, id, false);
             return;
@@ -1762,10 +1809,59 @@ impl H2 {
         self.turns.push_back(id);
     }
 
+    /// The HEADERS of an answer: `:status` and Dart's lines (an HPACK
+    /// block kept while they repeat, see [cache_head]), `content-length`
+    /// when `len` is known, and `date`.
+    #[allow(clippy::too_many_arguments)]
+    fn head(
+        &mut self,
+        id: u32,
+        status: u16,
+        lines: &[u8],
+        len: Option<u64>,
+        end_stream: bool,
+        date: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        // the block of `:status` and the lines: encoded again only when
+        // they change
+        if status != self.head_status || lines != &self.head_lines[..] {
+            self.cache_head(status, lines);
+        }
+        let mut block = std::mem::take(&mut self.head_buf);
+        block.clear();
+        let first = std::mem::take(&mut self.head_first_due);
+        if first {
+            // its own size updates come first: a due one is not needed
+            self.table_update = None;
+            block.extend_from_slice(&self.head_first);
+        } else {
+            block.extend_from_slice(&self.head_cached);
+        }
+        if let Some(n) = len {
+            length_field(n, &mut block);
+        }
+        date_field(date, &mut block);
+        write_block(
+            out,
+            id,
+            &block,
+            end_stream,
+            self.peer_frame,
+            &mut self.table_update,
+        );
+        self.head_buf = block;
+    }
+
     /// Adds DATA frames to `out` while less than [HOLD] waits there and
     /// the windows allow. Streams take turns, one frame each. The bytes of
     /// a streamed answer get a mark: Dart hears of them (STREAM_SENT) once
     /// `written` passes it, as for HTTP/1.1.
+    ///
+    /// A file answer reads its frame from the file here, straight into
+    /// `out`. So the file bytes of a connection in memory are at most
+    /// [HOLD] plus one frame, also with many file answers open: a stream
+    /// that has no window, or waits for its turn, holds none.
     pub(crate) fn send(
         &mut self,
         out: &mut Vec<u8>,
@@ -1783,7 +1879,7 @@ impl H2 {
                 continue; // reset by the client
             };
             let k = s
-                .unsent()
+                .left()
                 // a big peer frame size must not break [HOLD]
                 .min(self.peer_frame.min(MAX_FRAME))
                 .min(self.window as usize)
@@ -1795,16 +1891,35 @@ impl H2 {
                 continue;
             }
             misses = 0;
-            let end = s.done && k == s.unsent();
+            let end = s.done && k == s.left();
             // with trailers, their HEADERS ends the stream
             let flags = if end && s.trailers().is_empty() {
                 frame::END_STREAM
             } else {
                 0
             };
-            frame::write(out, frame::DATA, flags, id, &s.body[s.sent..s.sent + k]);
-            s.sent += k;
-            self.unsent -= k;
+            let at = out.len();
+            if let Some(f) = s.file() {
+                frame::write_head(out, frame::DATA, flags, id, k);
+                let sid = f.sid;
+                let whole = f.read(out, k);
+                if !whole || f.left == 0 {
+                    // all read, or the file is shorter than it was
+                    s.rare.as_mut().unwrap().file = None;
+                    self.files_done
+                        .push((sid, if whole { FILE_SENT } else { FILE_FAILED }));
+                }
+                if !whole {
+                    // the body can not be whole: the client sees it cut
+                    out.truncate(at);
+                    self.reset(out, id, frame::INTERNAL_ERROR);
+                    continue;
+                }
+            } else {
+                frame::write(out, frame::DATA, flags, id, &s.body[s.sent..s.sent + k]);
+                s.sent += k;
+                self.unsent -= k;
+            }
             s.wrote |= k > 0;
             s.stalled = None; // bytes moved: the stall clock starts again
             self.data_sent += k as u64;
@@ -1828,7 +1943,7 @@ impl H2 {
                     );
                 }
                 self.finish(out, id, true);
-            } else if s.unsent() > 0 {
+            } else if s.left() > 0 {
                 self.turns.push_back(id);
             } else {
                 s.turn = false; // a streamed answer waits for Dart
@@ -1844,6 +1959,12 @@ impl H2 {
                 .turns
                 .iter()
                 .any(|id| self.streams.get(id).is_some_and(|s| s.window > 0))
+    }
+
+    /// Answer body bytes held in the streams (not in the write buffer).
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.streams.values().map(|s| s.body.capacity()).sum()
     }
 
     /// True when body bytes wait but a window of the client is 0. The

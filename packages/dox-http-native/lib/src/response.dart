@@ -136,6 +136,27 @@ class NativeResponse implements HttpResponse {
     return body;
   }
 
+  /// The Future of [addFile] while the file is sent
+  Completer<void>? _file;
+  String _filePath = '';
+
+  /// Rust ended the stream of this response (STREAM_GONE). [code] 0: the
+  /// client is gone. A file answer also ends with 1 (sent) or 2 (the file
+  /// could not be sent).
+  void streamEnded(int code) {
+    Completer<void>? file = _file;
+    if (file == null || code == 0) return markGone();
+    _file = null;
+    if (code == 1) {
+      file.complete();
+    } else {
+      file.completeError(
+        FileSystemException('The file could not be sent', _filePath),
+      );
+    }
+    _complete();
+  }
+
   /// Rust sent [bytes] of the streamed body to the client. -1: the client
   /// is gone, stop sending.
   void streamed(int bytes) {
@@ -175,9 +196,16 @@ class NativeResponse implements HttpResponse {
   }
 
   /// The client is gone. Writes are dropped from now on, [addStream] stops
-  /// and [done] completes (with no error).
+  /// and [done] completes (with no error). A running [addFile] fails.
   void markGone() {
     _gone = true;
+    Completer<void>? file = _file;
+    if (file != null) {
+      _file = null;
+      file.completeError(
+        const HttpException('The client is gone before the file was sent'),
+      );
+    }
     Completer<void>? signal = _goneSignal;
     if (signal != null && !signal.isCompleted) signal.complete();
     StreamIterator<List<int>>? source = _source;
@@ -403,6 +431,64 @@ class NativeResponse implements HttpResponse {
   bool get hasRoom {
     if (_closed || _gone || _source != null) return true;
     return _stream != null && _unsent <= window;
+  }
+
+  /// Sends [length] bytes of the file at [path], from byte [start], as the
+  /// body, and ends the response. Rust opens and reads the file itself,
+  /// so no file byte goes through Dart. It reads a part only when the
+  /// connection can take it, so a big file, or many files on one HTTP/2
+  /// connection, keep little memory. Works on HTTP/1.1 and HTTP/2, with
+  /// and without TLS.
+  ///
+  /// The status and the headers are the ones set on this response (eg.
+  /// the content type, an ETag, `content-range` for a 206, cookies). The
+  /// `content-length` is always [length]: a [contentLength] set here is
+  /// not used. A HEAD request gets the head only, with that length. A
+  /// response with a body added before, or whose head went out (a
+  /// [flush]), throws a [StateError]. No [trailers] are sent.
+  ///
+  /// The Future completes when all bytes went out, or with an error:
+  /// - an [HttpException] when the client left before the end,
+  /// - a [FileSystemException] when the file could not be opened (the
+  ///   client then gets 404 with no body and none of the headers set
+  ///   here), or when it has fewer bytes than `start + length` (the head
+  ///   is out: HTTP/1.1 closes the connection, HTTP/2 resets the stream,
+  ///   so the client sees the body is not whole).
+  ///
+  /// Await it, or catch its error: an error with no listener is an
+  /// uncaught error. [done] completes with no error in all these cases.
+  ///
+  /// With `autoCompress`, the server gzips the file under the rules of a
+  /// buffered body: a file of more than 256 bytes and less than
+  /// [streamAt] bytes, a type that is not compressed already, and a client
+  /// that takes gzip. Then Rust reads the whole file and the client gets
+  /// the same bytes as when the file is added with [addStream] (a small
+  /// body is buffered and gzipped, a bigger one is streamed as is). So
+  /// replacing `addStream(file.openRead(...))` with this keeps the bytes
+  /// on the wire.
+  Future<void> addFile(String path, {int start = 0, required int length}) {
+    if (_closed) throw StateError('StreamSink is closed');
+    if (headers.sent || _size > 0 || _source != null) {
+      throw StateError('addFile: the response has a body already');
+    }
+    RangeError.checkNotNegative(start, 'start');
+    RangeError.checkNotNegative(length, 'length');
+    _checkCookies();
+    _closed = true;
+    NativeHttpServer server = _request.server;
+    if (server.goneIds.isNotEmpty) server.goneIds.remove(_request.id);
+    // from now on Rust tells the end by the stream id
+    server.watched.remove(_request.id);
+    Completer<void> file = _file = Completer<void>();
+    _filePath = path;
+    if (_gone) {
+      markGone();
+      _complete();
+      return file.future;
+    }
+    server.sendFile(_request, this, path, start, length);
+    headers.sent = true;
+    return file.future;
   }
 
   /// Sends what was added so far, like dart:io. The first flush sends the

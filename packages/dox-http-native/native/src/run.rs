@@ -80,9 +80,10 @@ use tungstenite::{Error as WsError, Message, Utf8Bytes};
 use crate::h2::{H2, PREFACE};
 use crate::tls::{self, Certs, Tls};
 use crate::{
-    BODY_END, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, Key, MAX_HEAD, MAX_RESERVE, MIN_QUEUE, POST,
-    REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT, STREAM_GONE, STREAM_SENT, WS_BINARY, WS_CLOSED,
-    WS_TEXT, WS_UNACKED, Zippers, bind, peer_bytes, post, rd16, rd32, unbind,
+    BODY_END, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, FILE_FAILED, FILE_SENT, Key, MAX_HEAD,
+    MAX_RESERVE, MIN_QUEUE, POST, REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT, STREAM_GONE,
+    STREAM_SENT, WS_BINARY, WS_CLOSED, WS_TEXT, WS_UNACKED, Zippers, bind, peer_bytes, post, rd16,
+    rd32, unbind,
 };
 
 const LISTENER: Token = Token(0);
@@ -129,6 +130,12 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 pub(crate) const MAX_HEADERS: usize = 100;
 /// most bytes of a chunk size line, with its extensions
 const CHUNK_LINE: usize = 1024;
+/// HTTP/1.1 file answer: the most file bytes one read puts in the write
+/// buffer. The next read comes only once they are all written.
+const FILE_CHUNK: usize = 64 * 1024;
+/// A file answer with gzip is read whole (Dart asks for it only below
+/// 64 KiB, see `NativeResponse.addFile`). A bigger one gets 404.
+const ZIP_FILE_MAX: u64 = 1 << 20;
 
 /// A chunk size line or a trailer block has a control byte that is not a
 /// tab or a `\r\n` pair. A lone `\n` (or `\r`) ends a line for some proxies,
@@ -164,6 +171,78 @@ struct Slot {
     stream: Option<(u64, Tail)>,
     /// stream body bytes in `out`, told to Dart once they are written
     unsent: u64,
+    /// a file answer (kind 11): read into `wbuf` once this slot is in
+    /// front and `wbuf` is written (see `Conn::fill_file`)
+    file: Option<Box<FileSrc>>,
+}
+
+/// The file of a file answer (kind 11). Rust opens it when the record
+/// comes and reads it a part at a time, only when the connection can take
+/// the part: HTTP/1.1 when the write buffer is all written, HTTP/2 when
+/// the stream has its turn, the windows allow and less than `HOLD` waits
+/// to be written. So the file bytes in memory stay at about one part per
+/// connection, not one per answer.
+///
+/// The reads are plain blocking reads on the loop thread (at most one part
+/// each, sequential, so the OS read-ahead helps). That is accepted: a
+/// read of a local file is short next to the socket work, and no thread
+/// hand-off is needed. A slow disk (eg. a network file system) does make
+/// the loop wait. No sendfile(2): TLS and HTTP/2 can not use it, and one
+/// path for all is simpler. Dropping it closes the file: the connection,
+/// the slot or the stream that holds it owns it, so a close, a shutdown
+/// or a stream reset never leaks the file descriptor.
+pub(crate) struct FileSrc {
+    file: std::fs::File,
+    /// bytes still to send
+    pub(crate) left: u64,
+    /// Dart's stream id: the end goes to Dart as STREAM_GONE with a code
+    pub(crate) sid: u64,
+}
+
+impl FileSrc {
+    /// Opens `path` (UTF-8) at `start`. None when it can not be opened or
+    /// is not a file.
+    fn open(path: &[u8], start: u64, len: u64, sid: u64) -> Option<Box<Self>> {
+        use std::io::{Seek, SeekFrom};
+        #[cfg(unix)]
+        let path = std::path::Path::new(
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path),
+        );
+        #[cfg(not(unix))]
+        let path = std::path::Path::new(std::str::from_utf8(path).ok()?);
+        let mut file = std::fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None; // eg. a folder opens on Unix
+        }
+        if start > 0 {
+            file.seek(SeekFrom::Start(start)).ok()?;
+        }
+        Some(Box::new(FileSrc {
+            file,
+            left: len,
+            sid,
+        }))
+    }
+
+    /// Appends the next `k` bytes (at most `left`) of the file to `out`.
+    /// False when the file ends before them (it is shorter than it was)
+    /// or a read fails: `out` then has only the bytes read.
+    pub(crate) fn read(&mut self, out: &mut Vec<u8>, k: usize) -> bool {
+        let at = out.len();
+        out.resize(at + k, 0);
+        let mut got = 0;
+        while got < k {
+            match self.file.read(&mut out[at + got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        out.truncate(at + got);
+        self.left -= got as u64;
+        got == k
+    }
 }
 
 /// How a streamed body is framed and how it ends.
@@ -1058,6 +1137,48 @@ impl Conn {
         }
     }
 
+    /// HTTP/1.1: a file answer is in front and has bytes due.
+    fn file_due(&self) -> bool {
+        self.h2.is_none() && self.slots.front().is_some_and(|s| s.file.is_some())
+    }
+
+    /// HTTP/1.1: reads the next part of the file answer in front into
+    /// `wbuf`, only when `wbuf` is all written. So a connection holds at
+    /// most [FILE_CHUNK] file bytes. At the end of the file the slot is
+    /// done and the answers after it move up. A file that ends early cuts
+    /// the connection after the bytes read, like a streamed body that
+    /// failed: the client sees the body is not whole.
+    fn fill_file(&mut self, msgs: &mut Msgs) {
+        if self.pending() > 0 || self.h2.is_some() {
+            return;
+        }
+        let Some(s) = self.slots.front_mut() else {
+            return;
+        };
+        let Some(f) = s.file.as_mut() else {
+            return;
+        };
+        if !s.out.is_empty() {
+            // its head waits in the slot: `pump` moves it first
+            return self.pump();
+        }
+        let k = f.left.min(FILE_CHUNK as u64) as usize;
+        let whole = f.read(&mut self.wbuf, k);
+        if whole && f.left > 0 {
+            return;
+        }
+        msgs.push(
+            f.sid,
+            STREAM_GONE,
+            if whole { FILE_SENT } else { FILE_FAILED },
+            b"",
+        );
+        s.file = None;
+        s.done = true;
+        s.close |= !whole;
+        self.pump();
+    }
+
     /// Moves the answers that are next in order to `wbuf`.
     fn pump(&mut self) {
         while let Some(front) = self.slots.front_mut() {
@@ -1821,7 +1942,10 @@ impl Core {
         let _ = self.poll.registry().deregister(&mut c.sock);
         self.wpool.keep(std::mem::take(&mut c.wbuf));
         for s in &c.slots {
-            if let Some((sid, _)) = s.stream
+            if let Some(f) = &s.file {
+                // the file closes with the connection
+                self.msgs.push(f.sid, STREAM_GONE, 0, b"");
+            } else if let Some((sid, _)) = s.stream
                 && self.streams.remove(&sid).is_some()
             {
                 self.msgs.push(sid, STREAM_GONE, 0, b"");
@@ -1847,6 +1971,12 @@ impl Core {
                 if self.streams.remove(&sid).is_some() {
                     self.msgs.push(sid, STREAM_GONE, 0, b"");
                 }
+            }
+            for (sid, code) in h2.files_done.drain(..) {
+                self.msgs.push(sid, STREAM_GONE, code, b"");
+            }
+            for sid in h2.files() {
+                self.msgs.push(sid, STREAM_GONE, 0, b"");
             }
         }
         if let Some(ws) = c.ws {
@@ -2151,13 +2281,17 @@ impl Core {
         loop {
             if let Some(h2) = c.h2.as_mut() {
                 h2.send(&mut c.wbuf, c.wpos, c.written, &mut c.marks);
+            } else {
+                c.fill_file(&mut self.msgs);
             }
             if c.unsent() && !c.flush() {
                 self.kill(idx);
                 return;
             }
-            // HTTP/2: all written, and more DATA may go now
-            if c.pending() > 0 || !c.h2.as_ref().is_some_and(|h| h.can_send()) {
+            // all written, and more DATA (HTTP/2) or file bytes may go now.
+            // ponytail: a fast client gets a whole file in one turn, as a
+            // big whole answer does: the socket buffer bounds it.
+            if c.pending() > 0 || !(c.h2.as_ref().is_some_and(|h| h.can_send()) || c.file_due()) {
                 break;
             }
         }
@@ -2177,6 +2311,9 @@ impl Core {
             for seq in h2.gone.drain(..) {
                 let id = ((idx as u64) << 32) | u64::from(seq);
                 self.msgs.push(id, REQUEST_GONE, 0, b"");
+            }
+            for (sid, code) in h2.files_done.drain(..) {
+                self.msgs.push(sid, STREAM_GONE, code, b"");
             }
             for sid in h2.gone_streams.drain(..) {
                 // The entry stays: Dart's end part (kind 8) still has to
@@ -2458,6 +2595,7 @@ impl Core {
                     let n = u64::from_le_bytes(body[..8].try_into().unwrap());
                     self.body_ack(id, n);
                 }
+                11 => self.file(id, status, kind, lines, body),
                 _ => {}
             }
         }
@@ -2653,6 +2791,115 @@ impl Core {
                 }
             }
         }
+        self.touch(idx);
+    }
+
+    /// True when request `id` waits for its answer.
+    fn waits(&self, id: u64) -> bool {
+        let seq = id as u32;
+        let Some(c) = self.conns.get((id >> 32) as usize) else {
+            return false;
+        };
+        if let Some(h2) = &c.h2 {
+            return h2.waits(seq);
+        }
+        let Some(first) = c.slots.front().map(|s| s.seq) else {
+            return false;
+        };
+        let i = seq.wrapping_sub(first) as usize;
+        c.slots.get(i).is_some_and(|s| s.seq == seq && !s.answered)
+    }
+
+    /// A file answer (kind 11): `body` is u64 stream id, u64 start, u64
+    /// length, then the path. See lib.rs.
+    fn file(&mut self, id: u64, status: u16, kind: u16, lines: &[u8], body: &[u8]) {
+        if body.len() < 24 {
+            return;
+        }
+        let word = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
+        let (sid, start, len) = (word(0), word(8), word(16));
+        // the kind 0 bits: gzip, its level, `connection: close`
+        let bits = kind & 0xff00;
+        if !self.waits(id) {
+            // the client is gone. The answer still goes to `answer`: on
+            // HTTP/2 it frees the slot of a request the client reset.
+            self.answer(id, 0, 0, b"", b"");
+            self.msgs.push(sid, STREAM_GONE, 0, b"");
+            return;
+        }
+        let src = FileSrc::open(&body[24..], start, len, sid);
+        // with gzip: the whole file, as a kind 0 answer (the same bytes as
+        // a buffered body)
+        let zip = kind & 0x100 != 0;
+        let whole = match src {
+            Some(mut f) if zip && len <= ZIP_FILE_MAX => {
+                let mut data = Vec::new();
+                f.read(&mut data, len as usize).then_some(data)
+            }
+            Some(f) if !zip => return self.file_parts(id, status, kind, lines, f),
+            _ => None,
+        };
+        let Some(data) = whole else {
+            // not sent yet: 404 with no body, and none of Dart's lines
+            // (they describe the file)
+            let close = kind & 0x200 != 0;
+            let lines: &[u8] = if close { b"connection: close\r\n" } else { b"" };
+            self.answer(id, 404, kind & 0x200, lines, b"");
+            self.msgs.push(sid, STREAM_GONE, FILE_FAILED, b"");
+            return;
+        };
+        self.answer(id, status, bits, lines, &data);
+        self.msgs.push(sid, STREAM_GONE, FILE_SENT, b"");
+    }
+
+    /// A file answer that is read a part at a time (see [FileSrc]).
+    fn file_parts(&mut self, id: u64, status: u16, kind: u16, lines: &[u8], src: Box<FileSrc>) {
+        let idx = (id >> 32) as usize;
+        let seq = id as u32;
+        let sid = src.sid;
+        let len = src.left;
+        let date = &self.date.1;
+        let c = &mut self.conns[idx]; // `waits` found it
+        self.wpool.lend(&mut c.wbuf);
+        if let Some(h2) = c.h2.as_mut() {
+            if !h2.file(seq, status, lines, src, date, &mut c.wbuf) {
+                self.msgs.push(sid, STREAM_GONE, 0, b"");
+            }
+            self.touch(idx);
+            return;
+        }
+        let first = c.slots.front().map_or(0, |s| s.seq);
+        let i = seq.wrapping_sub(first) as usize;
+        // as for kind 0: the last answer of a closing connection says so
+        let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
+        let s = &mut c.slots[i];
+        s.answered = true;
+        s.close |= last && s.key.is_none();
+        if kind & 0x200 != 0 {
+            s.close = true;
+            c.closing = true;
+        }
+        let mut way = Way::of(s);
+        way.said = kind & 0x200 != 0;
+        // HEAD keeps the length (the length a GET would have), with no body
+        let silent = way.head || no_body(status) || len == 0;
+        let mut out = Vec::new();
+        render_head(
+            &mut out,
+            status,
+            lines,
+            b"",
+            date,
+            way,
+            Len::Exact(len as usize),
+        );
+        if silent {
+            s.done = true;
+            self.msgs.push(sid, STREAM_GONE, FILE_SENT, b"");
+        } else {
+            s.file = Some(src);
+        }
+        c.put(i, &out, 0);
         self.touch(idx);
     }
 

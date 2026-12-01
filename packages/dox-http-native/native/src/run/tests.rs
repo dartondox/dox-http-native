@@ -86,6 +86,49 @@ fn ans(out: &mut Vec<u8>, id: u64, status: u16, kind: u16, lines: &[u8], body: &
     out.extend_from_slice(body);
 }
 
+/// The folder of the test files of the file answers (see [file_answer]).
+fn file_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("dox-file-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Makes the test file `name` with `len` bytes that differ from one
+/// another (a part at the wrong place shows). Returns its bytes.
+fn test_file(name: &str, len: usize) -> Vec<u8> {
+    let data: Vec<u8> = (0..len as u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+        .collect();
+    std::fs::write(file_dir().join(name), &data).unwrap();
+    data
+}
+
+/// The body of a file answer record (kind 11).
+fn file_body(sid: u64, start: u64, len: u64, name: &str) -> Vec<u8> {
+    let path = file_dir().join(name);
+    [
+        &sid.to_le_bytes()[..],
+        &start.to_le_bytes(),
+        &len.to_le_bytes(),
+        path.to_str().unwrap().as_bytes(),
+    ]
+    .concat()
+}
+
+/// `/f/<start>/<len>/<name>`: a file answer (kind 11) of the test file
+/// `name`, stream id = request id. `/fz/...`: the same with gzip.
+fn file_answer(r: &Rec, t: &str, out: &mut Vec<u8>) {
+    let p: Vec<&str> = t.splitn(5, '/').collect();
+    let (start, len) = (p[2].parse().unwrap(), p[3].parse().unwrap());
+    let body = file_body(r.id, start, len, p[4]);
+    if p[1] == "fz" {
+        let kind = 11 | 0x100 | (1 << 12);
+        ans(out, r.id, 200, kind, b"content-encoding: gzip\r\n", &body);
+    } else {
+        ans(out, r.id, 200, 11, b"content-type: text/plain\r\n", &body);
+    }
+}
+
 /// The test app. `/ws`, `/bye`, `/flood`, `/big` and `/wide` accept a
 /// WebSocket (ws id = request id, max message 8 bytes, `/big` and `/wide`
 /// 16 MiB). `/bye` then
@@ -147,6 +190,7 @@ fn app(r: &Rec, out: &mut Vec<u8>) {
                 ans(out, r.id, 0, 8, trailers, b"");
             }
             "/large" => ans(out, r.id, 200, 0, b"", &vec![b'x'; 8 << 20]),
+            t if t.starts_with("/f/") || t.starts_with("/fz/") => file_answer(r, t, out),
             "/zip" => ans(
                 out,
                 r.id,
@@ -3017,4 +3061,400 @@ fn alloc_mem_round_trip() {
         unsafe { dox_free_mem(p as *mut c_void) };
     }
     unsafe { dox_free_mem(std::ptr::null_mut()) };
+}
+
+// ---- file answers (kind 11) ----
+
+/// Reads one HTTP/1.1 answer with a `content-length`: (head, body). With
+/// `body` false (HEAD) it reads only the head.
+fn read_answer(s: &mut impl Read, body: bool) -> (String, Vec<u8>) {
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .map_or(0, |v| v.trim().parse().unwrap());
+    let mut data = vec![0u8; if body { len } else { 0 }];
+    s.read_exact(&mut data).unwrap();
+    (head, data)
+}
+
+/// The STREAM_GONE code of the first file answer that ended.
+fn file_end(log: &Mutex<Vec<Rec>>) -> u16 {
+    wait_for(log, |r| r.kind() == STREAM_GONE).code
+}
+
+/// HTTP/1.1, plain and TLS: a whole file and a range have the bytes of
+/// the file and its length. A file bigger than many write buffers (3 MB)
+/// comes whole. The connection stays usable: a HEAD (head only, with the
+/// length), a plain answer and pipelined file answers keep their order.
+#[test]
+fn file_answers_http1() {
+    let data = test_file("h1.bin", 3_000_000);
+    let small = test_file("h1-small.bin", 1000);
+    for tls in [false, true] {
+        let mut lim = limits();
+        lim.http2 = false;
+        let (port, log) = if tls { serve_tls(lim) } else { serve(lim) };
+        let mut s: Box<dyn ReadWrite> = if tls {
+            Box::new(tls_connect(port, &[]))
+        } else {
+            Box::new(connect(port))
+        };
+        s.write_all(b"GET /f/0/3000000/h1.bin HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let (head, body) = read_answer(&mut s, true);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("content-type: text/plain\r\n"), "{head}");
+        assert!(head.contains("content-length: 3000000\r\n"), "{head}");
+        assert!(body == data, "whole file");
+        s.write_all(b"GET /f/1000/5000/h1.bin HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let (_, body) = read_answer(&mut s, true);
+        assert!(body == data[1000..6000], "range");
+        s.write_all(b"HEAD /f/0/3000000/h1.bin HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let (head, _) = read_answer(&mut s, false);
+        assert!(head.contains("content-length: 3000000\r\n"), "{head}");
+        // pipelined: a file, a plain answer, a small file, a range
+        s.write_all(
+            b"GET /f/0/3000000/h1.bin HTTP/1.1\r\n\r\nGET /plain HTTP/1.1\r\n\r\n\
+              GET /f/0/1000/h1-small.bin HTTP/1.1\r\n\r\nGET /f/7/9/h1.bin HTTP/1.1\r\n\r\n",
+        )
+        .unwrap();
+        assert!(read_answer(&mut s, true).1 == data);
+        assert_eq!(read_answer(&mut s, true).1, b"/plain");
+        assert!(read_answer(&mut s, true).1 == small);
+        assert!(read_answer(&mut s, true).1 == data[7..16]);
+        let sent = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.kind() == STREAM_GONE && r.code == FILE_SENT)
+            .count();
+        assert_eq!(sent, 6, "each file answer told Dart it is sent");
+    }
+}
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// A missing file (or a folder) gets 404 with no body before any head
+/// went out: the connection stays usable. Dart hears FILE_FAILED.
+#[test]
+fn file_answer_missing_file_is_404() {
+    let (port, log) = serve(limits());
+    let mut s = connect(port);
+    s.write_all(b"GET /f/0/10/none.bin HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let (head, body) = read_answer(&mut s, true);
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert!(
+        head.contains("content-length: 0\r\n") && !head.contains("text/plain"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+    s.write_all(b"GET /again HTTP/1.1\r\n\r\n").unwrap();
+    assert_eq!(read_answer(&mut s, true).1, b"/again");
+    assert_eq!(file_end(&log), FILE_FAILED);
+}
+
+/// A file shorter than the length (it was cut after the head went out):
+/// the bytes it has, then the connection is cut, so the client sees the
+/// body is not whole. Dart hears FILE_FAILED.
+#[test]
+fn file_answer_truncated_file_cuts_the_connection() {
+    let data = test_file("short.bin", 100_000);
+    let (port, log) = serve(limits());
+    let mut s = connect(port);
+    s.write_all(b"GET /f/0/150000/short.bin HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).unwrap();
+    let at = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&got[..at]);
+    assert!(head.contains("content-length: 150000\r\n"), "{head}");
+    assert!(got[at..] == data, "only the bytes of the file");
+    assert_eq!(file_end(&log), FILE_FAILED);
+}
+
+/// gzip (kind bit 8): the file is read whole and sent like a kind 0
+/// answer with gzip, so the bytes are the same as for a buffered body.
+#[test]
+fn file_answer_with_gzip_is_a_whole_answer() {
+    let text = b"hello file ".repeat(500);
+    std::fs::write(file_dir().join("zip.txt"), &text).unwrap();
+    let (port, log) = serve(limits());
+    let mut s = connect(port);
+    let req = format!("GET /fz/0/{}/zip.txt HTTP/1.1\r\n\r\n", text.len());
+    s.write_all(req.as_bytes()).unwrap();
+    let (head, body) = read_answer(&mut s, true);
+    let mut z = Zippers::default();
+    let want = z.gzip(&text, 1);
+    assert!(head.contains("content-encoding: gzip\r\n"), "{head}");
+    assert_eq!(body, want, "the bytes of a kind 0 gzip answer");
+    assert_eq!(wait_for(&log, |r| r.kind() == STREAM_GONE).code, FILE_SENT);
+}
+
+/// HTTP/1.1: a client that does not read holds at most one part of the
+/// file in the write buffer. When it leaves mid-file, the connection and
+/// its file close, and Dart hears 0 (the client is gone).
+#[test]
+fn file_answer_http1_is_bounded_and_ends_when_the_client_leaves() {
+    test_file("big1.bin", 8 << 20);
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    s.write_all(b"GET /x HTTP/1.1\r\n\r\n").unwrap();
+    let r = collect(&mut core, &mut inb, 1).pop().unwrap();
+    let mut out = Vec::new();
+    ans(
+        &mut out,
+        r.id,
+        200,
+        11,
+        b"",
+        &file_body(r.id, 0, 8 << 20, "big1.bin"),
+    );
+    core.run(&out, &mut inb, 0).unwrap();
+    let end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < end {
+        core.run(&[], &mut inb, 0).unwrap();
+        let c = core.conns.iter().next().unwrap().1;
+        assert!(c.pending() <= FILE_CHUNK + 512, "{}", c.pending());
+    }
+    // it did not all go out: the socket is full
+    assert!(core.conns.iter().next().unwrap().1.slots[0].file.is_some());
+    drop(s);
+    let mut gone = None;
+    let end = Instant::now() + Duration::from_secs(5);
+    while gone.is_none() && Instant::now() < end {
+        let n = core.run(&[], &mut inb, 0).unwrap();
+        gone = records(&inb[..n])
+            .into_iter()
+            .find(|m| m.kind() == STREAM_GONE && m.id == r.id);
+    }
+    assert_eq!(gone.expect("told").code, 0);
+    assert_eq!(core.conns.len(), 0, "closed with its file");
+}
+
+/// A minimal HTTP/2 client for the tests: the preface, SETTINGS with the
+/// biggest stream window and a big connection window.
+fn h2_start(s: &mut impl Write) {
+    use crate::h2::frame;
+    let mut req = PREFACE.to_vec();
+    let mut set = Vec::new();
+    set.extend_from_slice(&4u16.to_be_bytes()); // INITIAL_WINDOW_SIZE
+    set.extend_from_slice(&0x7fff_ffffu32.to_be_bytes());
+    frame::write(&mut req, frame::SETTINGS, 0, 0, &set);
+    frame::write_window(&mut req, 0, 0x7fff_ffff - 65_535);
+    s.write_all(&req).unwrap();
+}
+
+fn h2_get(s: &mut impl Write, id: u32, method: &str, path: &str) {
+    use crate::h2::frame;
+    use crate::h2::hpack::encode_field;
+    let mut block = Vec::new();
+    for (n, v) in [(":method", method), (":scheme", "http"), (":path", path)] {
+        encode_field(n.as_bytes(), v.as_bytes(), &mut block);
+    }
+    let mut req = Vec::new();
+    frame::write_headers(&mut req, id, &block, true, 16 * 1024);
+    s.write_all(&req).unwrap();
+}
+
+/// One answer of an HTTP/2 stream: status, content-length, body, and the
+/// RST_STREAM code when it was reset.
+#[derive(Default, Debug)]
+struct H2Answer {
+    status: u16,
+    length: Option<u64>,
+    body: Vec<u8>,
+    reset: Option<u32>,
+    ended: bool,
+}
+
+/// Reads frames until `count` streams ended (END_STREAM or RST_STREAM).
+fn h2_read(s: &mut impl Read, count: usize) -> HashMap<u32, H2Answer> {
+    use crate::h2::frame;
+    let mut dec = crate::h2::hpack::Decoder::new(4096);
+    let mut got: HashMap<u32, H2Answer> = HashMap::new();
+    let (mut buf, mut p) = (Vec::new(), 0);
+    let mut chunk = vec![0u8; 1 << 16];
+    while got.values().filter(|a| a.ended).count() < count {
+        let k = s.read(&mut chunk).unwrap();
+        assert!(k > 0, "closed");
+        buf.extend_from_slice(&chunk[..k]);
+        while let Some(h) = frame::read_head(&buf[p..]) {
+            let end = p + frame::HEAD + h.len;
+            if end > buf.len() {
+                break;
+            }
+            let payload = &buf[p + frame::HEAD..end];
+            p = end;
+            if h.id == 0 {
+                continue;
+            }
+            let a = got.entry(h.id).or_default();
+            match h.kind {
+                frame::HEADERS => {
+                    dec.decode(payload, 1 << 16, |n, v| match n {
+                        b":status" => a.status = std::str::from_utf8(v).unwrap().parse().unwrap(),
+                        b"content-length" => {
+                            a.length = Some(std::str::from_utf8(v).unwrap().parse().unwrap())
+                        }
+                        _ => {}
+                    })
+                    .unwrap();
+                }
+                frame::DATA => a.body.extend_from_slice(payload),
+                frame::RST_STREAM => {
+                    a.reset = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+                    a.ended = true;
+                }
+                _ => {}
+            }
+            if h.kind != frame::RST_STREAM && h.flags & frame::END_STREAM != 0 {
+                a.ended = true;
+            }
+        }
+    }
+    got
+}
+
+/// HTTP/2, h2c and TLS: whole files, a range, a file bigger than many
+/// output buffers, HEAD (HEADERS only, with the length), a missing file
+/// (404) and a file shorter than its length (the stream is reset), all on
+/// one connection at once. The other streams are not hurt.
+#[test]
+fn file_answers_http2() {
+    let data = test_file("h2.bin", 2_000_000);
+    test_file("h2-short.bin", 50_000);
+    for tls in [false, true] {
+        let (port, log) = if tls {
+            serve_tls(limits())
+        } else {
+            serve(limits())
+        };
+        let mut s: Box<dyn ReadWrite> = if tls {
+            Box::new(tls_connect(port, &[b"h2"]))
+        } else {
+            Box::new(connect(port))
+        };
+        h2_start(&mut s);
+        h2_get(&mut s, 1, "GET", "/f/0/2000000/h2.bin");
+        h2_get(&mut s, 3, "GET", "/f/500/70000/h2.bin");
+        h2_get(&mut s, 5, "HEAD", "/f/0/2000000/h2.bin");
+        h2_get(&mut s, 7, "GET", "/f/0/10/none.bin");
+        h2_get(&mut s, 9, "GET", "/f/0/90000/h2-short.bin");
+        h2_get(&mut s, 11, "GET", "/f/0/2000000/h2.bin");
+        h2_get(&mut s, 13, "GET", "/f/0/0/h2.bin");
+        let got = h2_read(&mut s, 7);
+        for id in [1, 11] {
+            let a = &got[&id];
+            assert_eq!((a.status, a.length, a.reset), (200, Some(2_000_000), None));
+            assert!(a.body == data, "stream {id}");
+        }
+        assert!(got[&3].body == data[500..70_500], "range");
+        assert_eq!((got[&5].length, got[&5].body.len()), (Some(2_000_000), 0));
+        assert_eq!((got[&7].status, got[&7].body.len()), (404, 0));
+        assert_eq!(got[&9].reset, Some(crate::h2::frame::INTERNAL_ERROR));
+        assert!(got[&9].body.len() <= 50_000);
+        assert_eq!((got[&13].length, got[&13].body.len()), (Some(0), 0));
+        let codes = |want: u16| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind() == STREAM_GONE && r.code == want)
+                .count()
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while (codes(FILE_SENT), codes(FILE_FAILED)) != (5, 2) {
+            assert!(
+                Instant::now() < end,
+                "{} {}",
+                codes(FILE_SENT),
+                codes(FILE_FAILED)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// 32 file answers open on one HTTP/2 connection whose client does not
+/// read: the file bytes in memory are those of the write buffer (at most
+/// HOLD and one frame), not a part per answer. The streams hold none. A
+/// stream the client resets ends its file (Dart hears 0). Then the client
+/// reads, and each answer is whole.
+#[test]
+fn file_answers_http2_are_bounded_per_connection() {
+    use crate::h2::frame;
+    let data = test_file("h2-many.bin", 300_000);
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    // a small receive buffer, so the socket fills soon
+    socket2::SockRef::from(&s)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    h2_start(&mut s);
+    for i in 0..32 {
+        h2_get(&mut s, 1 + 2 * i, "GET", "/x");
+    }
+    let reqs = collect(&mut core, &mut inb, 32);
+    assert_eq!(reqs.len(), 32);
+    let mut out = Vec::new();
+    for r in &reqs {
+        ans(
+            &mut out,
+            r.id,
+            200,
+            11,
+            b"",
+            &file_body(r.id, 0, 300_000, "h2-many.bin"),
+        );
+    }
+    core.run(&out, &mut inb, 0).unwrap();
+    let end = Instant::now() + Duration::from_millis(300);
+    let mut most = 0;
+    while Instant::now() < end {
+        core.run(&[], &mut inb, 0).unwrap();
+        let c = core.conns.iter().next().unwrap().1;
+        most = most.max(c.pending());
+        assert_eq!(
+            c.h2.as_ref().unwrap().held_bytes(),
+            0,
+            "no file bytes in the streams"
+        );
+    }
+    // HOLD (64 KiB), one more frame and its head, some HEADERS
+    assert!(most <= 64 * 1024 + 16 * 1024 + 9 + 4096, "{most}");
+    assert!(most > 0);
+    // the client resets stream 63 (the last one: it got nothing yet)
+    let mut rst = Vec::new();
+    frame::write_rst(&mut rst, 63, frame::CANCEL);
+    s.write_all(&rst).unwrap();
+    let last = reqs[31].id;
+    let mut gone = None;
+    let end = Instant::now() + Duration::from_secs(5);
+    while gone.is_none() && Instant::now() < end {
+        let n = core.run(&[], &mut inb, 0).unwrap();
+        gone = records(&inb[..n])
+            .into_iter()
+            .find(|m| m.kind() == STREAM_GONE && m.id == last);
+    }
+    assert_eq!(gone.expect("told").code, 0);
+    let reader = std::thread::spawn(move || h2_read(&mut s, 31));
+    while !reader.is_finished() {
+        core.run(&[], &mut inb, 0).unwrap();
+    }
+    let got = reader.join().unwrap();
+    for i in 0..31 {
+        assert!(got[&(1 + 2 * i)].body == data, "stream {}", 1 + 2 * i);
+    }
 }

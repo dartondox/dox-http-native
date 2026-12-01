@@ -1,3 +1,13 @@
+## Unreleased
+
+- New: `NativeResponse.addFile(path, start: 0, length: n)` sends a part of a file as the body. Rust opens and reads the file. No file byte goes through Dart. Nothing in this package uses it yet. `addStream`, `add`, `flush` and `autoCompress` do not change.
+  - Rust reads one part of the file only when the connection can take it. On HTTP/1.1, a part of 64 kB goes into the write buffer only after the buffer is empty. On HTTP/2, a file stream reads one DATA frame when it has its turn and flow-control window, and when less than 64 kB waits to be written. Thus the file bytes in memory stay at approximately 80 kB for each connection, also with 32 file answers open on it. Before, with `addStream`, each streamed answer kept up to 1 MB in Rust.
+  - The status and the headers are the ones that the handler set. The `content-length` is always `length`. A HEAD request gets only the head, with that length. It works on HTTP/1.1 and HTTP/2, with and without TLS.
+  - The Future completes when all bytes went out. It fails with a `FileSystemException` when the file does not open (the client gets 404 with no body), or when the file has fewer bytes than `start + length` (HTTP/1.1 closes the connection, HTTP/2 resets the stream). It fails with an `HttpException` when the client leaves before the end.
+  - With `autoCompress`, a file of more than 256 bytes and less than 64 kB gets gzip under the usual rules. Rust then reads the whole file and sends it as a buffered answer. Thus the bytes are the same as with `addStream(file.openRead())`.
+  - The file reads are blocking reads on the thread of the isolate, one part at a time. A file closes when its answer ends, when the client leaves or resets the stream, and when the server closes.
+- ABI version 12 (was 11). The new answer record has kind 11. A library of an older version does not load. In a git checkout, run `cargo build --release` in `native/`.
+
 ## 3.2.7
 
 - Fix: when an isolate stops without `close()` (for example, after an uncaught error), its server now frees all of its memory. Before, each such server kept 2 open files (the poll file) and its write buffers. The 2 Dart buffers of the server also stayed (192 kB). A worker isolate that Dox starts again after each crash thus used more open files each time. Now the idle thread frees the server when it finds that the isolate stopped, and a `NativeFinalizer` frees the Dart buffers. `dox_alloc_mem` and `dox_free_mem` are new in the native library for these buffers. The other native functions do not change.

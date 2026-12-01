@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use slab::Slab;
 
+use crate::run::FileSrc;
+
 /// A request body that comes in DATA frames. Buffered: Dart gets the
 /// request once it is whole. Streamed: Dart has the request and gets each
 /// DATA as a BODY_PART.
@@ -55,6 +57,9 @@ pub(crate) struct Rare {
     /// the trailers of a streamed answer (an HPACK block), sent after the
     /// last DATA. Empty: none.
     pub(crate) trailers: Vec<u8>,
+    /// a file answer (kind 11): the DATA is read from it, a frame at a
+    /// time, when the stream has its turn (see `H2::send`)
+    pub(crate) file: Option<Box<FileSrc>>,
 }
 
 pub(crate) struct Stream {
@@ -138,9 +143,20 @@ impl Stream {
         self.recv.as_ref().is_some_and(|r| r.streamed)
     }
 
-    /// body bytes not sent yet
+    /// body bytes not sent yet, in memory
     pub(crate) fn unsent(&self) -> usize {
         self.body.len() - self.sent
+    }
+
+    /// the file of a file answer, while bytes of it are due
+    pub(crate) fn file(&mut self) -> Option<&mut FileSrc> {
+        self.rare.as_mut()?.file.as_deref_mut()
+    }
+
+    /// body bytes not sent yet: in memory, or still in the file
+    pub(crate) fn left(&self) -> usize {
+        let file = self.rare.as_ref().and_then(|r| r.file.as_ref());
+        self.unsent() + file.map_or(0, |f| f.left as usize)
     }
 
     /// Adds answer body bytes. Sent bytes are dropped first, so a long
