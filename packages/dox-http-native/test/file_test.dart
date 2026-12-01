@@ -16,6 +16,9 @@ late Uint8List big;
 /// how each [NativeResponse.addFile] ended: 'sent' or the error type
 final List<String> ends = <String>[];
 
+/// the requests of `/held`, kept by the test
+final List<NativeRequest> held = <NativeRequest>[];
+
 /// `/file?name=&start=&length=` sends that part of the file with
 /// [NativeResponse.addFile] (206 with `content-range` when `start` is
 /// given), `/late?...` the same after the client reset the stream,
@@ -31,6 +34,7 @@ Future<void> handle(HttpRequest req) async {
     return res.end();
   }
   String path = '${dir.path}/$name';
+  if (req.uri.path == '/held') held.add(req as NativeRequest);
   if (req.uri.path == '/late') {
     // the client resets the stream first, then the file goes
     await res.gone.timeout(const Duration(seconds: 5));
@@ -426,6 +430,26 @@ void main() {
     await other.close(force: true);
     await endsReach(1);
     expect(ends, <String>['HttpException']);
+    s.destroy();
+  });
+
+  test('a request whose file still goes out is not answered yet', () async {
+    held.clear();
+    Socket s = await Socket.connect('127.0.0.1', server.port);
+    // a 3 MB file to a client that does not read yet
+    s.write('GET /held?name=big.bin&length=3000000 HTTP/1.1\r\n\r\n');
+    StreamIterator<List<int>> input = StreamIterator<List<int>>(s);
+    await input.moveNext();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    // the batch is over: the request is detached, not answered
+    expect(held.single.response.isClosed, isTrue);
+    expect(held.single.isAnswered, isFalse);
+    List<int> rest = List<int>.of(input.current);
+    (String, List<int>) got = await readAnswer(input, rest);
+    expect(got.$2, big);
+    await endsReach(1);
+    expect(held.single.isAnswered, isTrue);
+    await input.cancel();
     s.destroy();
   });
 

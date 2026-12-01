@@ -3814,3 +3814,162 @@ fn tls_hello_retry_still_counts_as_signing() {
     assert_eq!(t.flights, 1);
     assert!(t.may_sign(), "the next step signs");
 }
+
+/// Under a load that fills Dart's buffer with new requests in every call,
+/// the end records of file answers (STREAM_GONE) still come back within a
+/// few calls: they are never starved by the requests. 20 clients each
+/// pipeline many requests and read all answers.
+#[test]
+fn file_ends_are_not_starved_by_new_requests() {
+    test_file("tiny.bin", 100);
+    let (mut core, port) = new_core(limits());
+    // room for some 30 request records only
+    let mut inb = vec![0u8; 2048];
+    let mut readers = Vec::new();
+    for _ in 0..20 {
+        let mut s = connect(port);
+        let mut r = s.try_clone().unwrap();
+        readers.push(std::thread::spawn(move || {
+            let mut buf = vec![0u8; 1 << 16];
+            while matches!(r.read(&mut buf), Ok(k) if k > 0) {}
+        }));
+        std::thread::spawn(move || {
+            let req = b"GET /x HTTP/1.1\r\n\r\n".repeat(500);
+            let _ = s.write_all(&req);
+            std::thread::sleep(Duration::from_secs(30));
+        });
+    }
+    let (mut answered, mut ended, mut most, mut full) = (0u64, 0u64, 0u64, 0);
+    let mut out = Vec::new();
+    let end = Instant::now() + Duration::from_secs(10);
+    while answered < 5000 && Instant::now() < end {
+        let n = core.run(&out, &mut inb, 0).unwrap();
+        out.clear();
+        let recs = records(&inb[..n]);
+        let reqs = recs.iter().filter(|r| r.kind() == 0).count();
+        full += usize::from(n + 200 > inb.len() && reqs > 0);
+        for r in recs {
+            match r.kind() {
+                0 => {
+                    answered += 1;
+                    ans(
+                        &mut out,
+                        r.id,
+                        200,
+                        11,
+                        b"",
+                        &file_body(r.id, 0, 100, "tiny.bin"),
+                    );
+                }
+                5 => {
+                    assert_eq!(r.code, FILE_SENT);
+                    ended += 1;
+                }
+                _ => {}
+            }
+        }
+        most = most.max(answered - ended);
+    }
+    assert!(answered >= 5000, "{answered} answered");
+    assert!(full > 50, "the buffer was full of requests ({full} calls)");
+    // at most a few calls of answers wait for their end record
+    assert!(most <= 200, "{most} file answers had no end record");
+}
+
+/// Many fast downloads together read at most FILE_CALL (and one part) of
+/// file bytes in one call. All files still come whole.
+#[test]
+fn file_bytes_per_call_are_bounded_for_all_connections() {
+    let data = test_file("call.bin", 2 << 20);
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut socks: Vec<StdStream> = (0..6).map(|_| connect(port)).collect();
+    for s in &mut socks {
+        s.write_all(b"GET /x HTTP/1.1\r\n\r\n").unwrap();
+    }
+    let reqs = collect(&mut core, &mut inb, 6);
+    assert_eq!(reqs.len(), 6);
+    // big socket buffers: each connection could take its whole share
+    for (_, c) in core.conns.iter() {
+        let _ = socket2::SockRef::from(&c.sock).set_send_buffer_size(4 << 20);
+    }
+    for s in &socks {
+        let _ = socket2::SockRef::from(s).set_recv_buffer_size(4 << 20);
+    }
+    let readers: Vec<_> = socks
+        .into_iter()
+        .map(|mut s| std::thread::spawn(move || read_answer(&mut s, true).1))
+        .collect();
+    let mut out = Vec::new();
+    for r in &reqs {
+        ans(
+            &mut out,
+            r.id,
+            200,
+            11,
+            b"",
+            &file_body(r.id, 0, 2 << 20, "call.bin"),
+        );
+    }
+    // the file bytes each connection read so far (a closed one is gone)
+    let read = |core: &Core| -> HashMap<usize, u64> {
+        core.conns.iter().map(|(i, c)| (i, c.file_read)).collect()
+    };
+    let mut before = HashMap::new();
+    let mut first = true;
+    while first || !readers.iter().all(|r| r.is_finished()) {
+        core.run(if first { &out } else { &[] }, &mut inb, 0)
+            .unwrap();
+        first = false;
+        let now = read(&core);
+        let call: u64 = now
+            .iter()
+            .map(|(i, &v)| v - before.get(i).copied().unwrap_or(0))
+            .sum();
+        assert!(call <= FILE_CALL + FILE_CHUNK as u64, "{call}");
+        before = now;
+    }
+    for r in readers {
+        assert!(r.join().unwrap() == data);
+    }
+}
+
+/// A connection whose turn writes no handshake flight (eg. a partial
+/// ClientHello) gives its slot back: 20 such connections ahead in the
+/// queue do not stop the 16 real handshakes of that call.
+#[test]
+fn tls_turns_without_a_flight_do_not_count() {
+    let (mut core, port) = tls_core(Limits {
+        http2: false,
+        ..limits()
+    });
+    let mut inb = vec![0u8; 1 << 18];
+    let mut partial = Vec::new();
+    for _ in 0..20 {
+        let mut raw = connect(port);
+        raw.write_all(&[0x16, 0x03]).unwrap(); // a part of a record head
+        partial.push(raw);
+    }
+    accept(&mut core, &mut inb, 20);
+    let mut hellos = Vec::new();
+    for _ in 0..HANDSHAKES_PER_CALL {
+        let mut c = tls_client(&[]);
+        let mut raw = connect(port);
+        let mut hello = Vec::new();
+        c.write_tls(&mut hello).unwrap();
+        raw.write_all(&hello).unwrap();
+        hellos.push((c, raw));
+    }
+    // all are queued again: the 20 partial ones first
+    for p in &mut partial {
+        p.write_all(&[0x01]).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    core.run(&[], &mut inb, 0).unwrap();
+    let flights = core
+        .conns
+        .iter()
+        .filter(|(_, c)| c.tls.as_ref().is_some_and(|t| t.sent > 0))
+        .count();
+    assert_eq!(flights, HANDSHAKES_PER_CALL);
+}

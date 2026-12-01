@@ -138,6 +138,10 @@ class NativeResponse implements HttpResponse {
 
   /// The Future of [addFile] while the file is sent
   Completer<void>? _file;
+
+  /// true while Rust sends the file of [addFile]. The response is closed,
+  /// but the app still holds the request until the Future completes.
+  bool get sendsFile => _file != null;
   String _filePath = '';
 
   /// Rust ended the stream of this response (STREAM_GONE). [code] 0: the
