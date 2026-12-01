@@ -3459,10 +3459,12 @@ fn file_answers_http2_are_bounded_per_connection() {
     }
 }
 
-/// A burst of new TLS connections does at most HANDSHAKES_PER_CALL
+/// A burst of new TLS connections signs at most HANDSHAKES_PER_CALL
 /// handshakes per call: a connection that is already open gets its
-/// request in the first call, while most handshakes still wait. Then the
-/// others all finish, some calls later (none waits for ever).
+/// request in the first call, while most handshakes still wait. A client
+/// that got the server's flight sends its Finished and first request:
+/// that comes in the next call, not after the burst. Then the others all
+/// finish, some calls later (none waits for ever).
 #[test]
 fn tls_handshakes_per_call_are_limited() {
     const NEW: usize = 64;
@@ -3511,7 +3513,37 @@ fn tls_handshakes_per_call_are_limited() {
     );
     assert_eq!(core.conns.len(), NEW + 1, "all accepted");
     assert_eq!(waiting(&core), NEW - HANDSHAKES_PER_CALL);
-    let mut calls = 1;
+    // the clients that got the server's flight send their Finished with a
+    // request: that turn is cheap and is not held back behind the
+    // ClientHellos that still wait
+    let mut done = 0;
+    for (c, raw) in &mut hellos {
+        raw.set_nonblocking(true).unwrap();
+        if c.read_tls(raw).is_err() {
+            continue; // nothing yet: its ClientHello waits
+        }
+        c.process_new_packets().unwrap();
+        c.writer()
+            .write_all(b"GET /first HTTP/1.1\r\n\r\n")
+            .unwrap();
+        while c.wants_write() {
+            c.write_tls(raw).unwrap();
+        }
+        done += 1;
+    }
+    assert_eq!(done, HANDSHAKES_PER_CALL);
+    std::thread::sleep(Duration::from_millis(100));
+    let n = core.run(&[], &mut inb, 0).unwrap();
+    let first = records(&inb[..n])
+        .iter()
+        .filter(|r| r.target == "/first")
+        .count();
+    assert_eq!(
+        first, HANDSHAKES_PER_CALL,
+        "first requests in the next call"
+    );
+    assert_eq!(waiting(&core), NEW - 2 * HANDSHAKES_PER_CALL);
+    let mut calls = 2;
     let end = Instant::now() + Duration::from_secs(5);
     while waiting(&core) > 0 {
         assert!(Instant::now() < end, "{} wait", waiting(&core));
