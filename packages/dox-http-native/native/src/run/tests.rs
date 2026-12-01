@@ -3458,3 +3458,68 @@ fn file_answers_http2_are_bounded_per_connection() {
         assert!(got[&(1 + 2 * i)].body == data, "stream {}", 1 + 2 * i);
     }
 }
+
+/// A burst of new TLS connections does at most HANDSHAKES_PER_CALL
+/// handshakes per call: a connection that is already open gets its
+/// request in the first call, while most handshakes still wait. Then the
+/// others all finish, some calls later (none waits for ever).
+#[test]
+fn tls_handshakes_per_call_are_limited() {
+    const NEW: usize = 64;
+    let (mut core, port) = tls_core(Limits {
+        http2: false,
+        ..limits()
+    });
+    let (mut inb, mut out) = (vec![0u8; 1 << 18], Vec::new());
+    // an open connection, its handshake done
+    let (tx, rx) = mpsc::channel();
+    let open = std::thread::spawn(move || {
+        let mut s = tls_connect(port, &[]);
+        s.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(read_answer(&mut s, true).1, b"/a");
+        tx.send(()).unwrap();
+        s
+    });
+    while rx.try_recv().is_err() {
+        turn(&mut core, &mut inb, &mut out, 0);
+    }
+    let mut s = open.join().unwrap();
+    // NEW clients send their ClientHello, then the open one a request
+    let mut hellos = Vec::new();
+    for _ in 0..NEW {
+        let mut c = tls_client(&[]);
+        let mut raw = connect(port);
+        let mut hello = Vec::new();
+        c.write_tls(&mut hello).unwrap();
+        raw.write_all(&hello).unwrap();
+        hellos.push((c, raw));
+    }
+    s.write_all(b"GET /b HTTP/1.1\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    // the handshake flight of the server is out: its first step is done
+    let waiting = |core: &Core| {
+        core.conns
+            .iter()
+            .filter(|(_, c)| c.tls.as_ref().is_some_and(|t| t.sent == 0))
+            .count()
+    };
+    let n = core.run(&[], &mut inb, 0).unwrap();
+    let got = records(&inb[..n]);
+    assert!(
+        got.iter().any(|r| r.target == "/b"),
+        "the open connection first"
+    );
+    assert_eq!(core.conns.len(), NEW + 1, "all accepted");
+    assert_eq!(waiting(&core), NEW - HANDSHAKES_PER_CALL);
+    let mut calls = 1;
+    let end = Instant::now() + Duration::from_secs(5);
+    while waiting(&core) > 0 {
+        assert!(Instant::now() < end, "{} wait", waiting(&core));
+        core.run(&[], &mut inb, 0).unwrap();
+        calls += 1;
+    }
+    assert!(
+        calls <= NEW.div_ceil(HANDSHAKES_PER_CALL) + 2,
+        "{calls} calls"
+    );
+}

@@ -6,6 +6,7 @@
   - The Future completes when all bytes went out. It fails with a `FileSystemException` when the file does not open (the client gets 404 with no body), or when the file has fewer bytes than `start + length` (HTTP/1.1 closes the connection, HTTP/2 resets the stream). It fails with an `HttpException` when the client leaves before the end.
   - With `autoCompress`, a file of more than 256 bytes and less than 64 kB gets gzip under the usual rules. Rust then reads the whole file and sends it as a buffered answer. Thus the bytes are the same as with `addStream(file.openRead())`.
   - The file reads are blocking reads on the thread of the isolate, one part at a time. A file closes when its answer ends, when the client leaves or resets the stream, and when the server closes.
+- Lower latency with many new TLS connections: one call of the server loop now does a maximum of 16 TLS handshakes. Each handshake signs with the private key, and this takes approximately 1 ms of CPU for an RSA 2048 key. Before, a burst of new connections (for example 4,096) did all of the handshakes in one call. The requests of the connections that were already open then waited for all of the handshakes. Now these requests go to Dart between the handshakes. The other new connections wait in order for the next calls, and the next call starts immediately. Plain HTTP does not change.
 - ABI version 12 (was 11). The new answer record has kind 11. A library of an older version does not load. In a git checkout, run `cargo build --release` in `native/`.
 
 ## 3.2.7

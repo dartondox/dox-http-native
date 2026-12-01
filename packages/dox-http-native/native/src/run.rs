@@ -133,6 +133,17 @@ const CHUNK_LINE: usize = 1024;
 /// HTTP/1.1 file answer: the most file bytes one read puts in the write
 /// buffer. The next read comes only once they are all written.
 const FILE_CHUNK: usize = 64 * 1024;
+/// Most TLS connections in their handshake that get a turn in one
+/// `dox_run` call. A turn of such a connection runs the handshake step of
+/// rustls, and the first one signs with the private key: about 1 ms of
+/// CPU for RSA 2048. With no limit, a burst of new TLS connections (eg.
+/// 4,096 at once) did all their handshakes in one call, and the requests
+/// of the connections that were already open waited for all of them. The
+/// rest stay queued (in order) for the next call, which comes at once
+/// (see `dox_run`), so a handshake waits at most some calls, never for
+/// ever. 16 is about 16 ms of RSA work per call. Plain connections, and
+/// TLS connections after their handshake, do not count.
+const HANDSHAKES_PER_CALL: usize = 16;
 /// A file answer with gzip is read whole (Dart asks for it only below
 /// 64 KiB, see `NativeResponse.addFile`). A bigger one gets 404.
 const ZIP_FILE_MAX: u64 = 1 << 20;
@@ -3123,6 +3134,7 @@ impl Core {
             self.accept_all();
         }
         let mut n = 0;
+        let mut handshakes = 0;
         // each connection gets one turn per call. One queued again in this
         // call (eg. a WebSocket with more frames) waits for the next call,
         // so Dart gets the requests of the others first.
@@ -3174,6 +3186,17 @@ impl Core {
                     self.arm_timer(idx); // see `Due::Gone`
                 }
                 continue;
+            }
+            if c.tls.as_ref().is_some_and(|t| t.conn.is_handshaking()) {
+                if handshakes == HANDSHAKES_PER_CALL {
+                    // the next call (see HANDSHAKES_PER_CALL). It stays
+                    // queued, so its timers and the connection count are
+                    // as before.
+                    self.ready.pop_front();
+                    self.ready.push_back(idx);
+                    continue;
+                }
+                handshakes += 1;
             }
             let lent = c.lend(&mut self.scratch);
             // parse writes too (eg. HTTP/2 SETTINGS and WINDOW_UPDATE)
