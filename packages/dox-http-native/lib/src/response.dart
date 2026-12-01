@@ -460,8 +460,8 @@ class NativeResponse implements HttpResponse {
   ///
   /// With `autoCompress`, the server gzips the file under the rules of a
   /// buffered body: a file of more than 256 bytes and less than
-  /// [streamAt] bytes, a type that is not compressed already, and a client
-  /// that takes gzip. Then Rust reads the whole file and the client gets
+  /// [streamAt] bytes, a type that is not compressed already, a client
+  /// that takes gzip, and not a part of a body (206 or `content-range`). Then Rust reads the whole file and the client gets
   /// the same bytes as when the file is added with [addStream] (a small
   /// body is buffered and gzipped, a bigger one is streamed as is). So
   /// replacing `addStream(file.openRead(...))` with this keeps the bytes
@@ -481,11 +481,8 @@ class NativeResponse implements HttpResponse {
     server.watched.remove(_request.id);
     Completer<void> file = _file = Completer<void>();
     _filePath = path;
-    if (_gone) {
-      markGone();
-      _complete();
-      return file.future;
-    }
+    // also when the client is gone: each answer goes to Rust (it frees an
+    // HTTP/2 stream slot), and Rust says it is gone (STREAM_GONE 0)
     server.sendFile(_request, this, path, start, length);
     headers.sent = true;
     return file.future;

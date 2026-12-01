@@ -1022,15 +1022,19 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// [_pump] as one closure: a tear-off makes a new one on each use
   late final void Function() _pumpCallback = _pump;
 
-  /// true when the client takes gzip and the body is not encoded yet.
+  /// true when the client takes gzip and the body is not encoded yet, and
+  /// it is not a part of a body (206, or a `content-range` header).
   /// Then it sets `content-encoding` and Rust gzips the body. When the
   /// body could be gzipped, it also adds `Vary: Accept-Encoding`, so a
   /// shared cache does not give gzip to a client that can not read it.
   bool _gzip(NativeRequest req, NativeResponse res) {
+    // a part of a body (206): `content-range` counts the plain bytes
+    if (res.statusCode == HttpStatus.partialContent) return false;
     NativeHeaders headers = res.headers;
     if (headers.isShared || headers.sharedType != null) {
       return _gzipShared(req, headers);
     }
+    if (headers.value(HttpHeaders.contentRangeHeader) != null) return false;
     if (headers.value(HttpHeaders.contentEncodingHeader) != null) {
       return false;
     }

@@ -133,8 +133,8 @@ const CHUNK_LINE: usize = 1024;
 /// HTTP/1.1 file answer: the most file bytes one read puts in the write
 /// buffer. The next read comes only once they are all written.
 const FILE_CHUNK: usize = 64 * 1024;
-/// Most new TLS connections whose first handshake step runs in one
-/// `dox_run` call. That step (the ClientHello) signs with the private key:
+/// Most new TLS connections whose signing handshake step runs in one
+/// `dox_run` call (see `Tls::may_sign`). That step signs with the private key:
 /// about 1 ms of CPU for RSA 2048. With no limit, a burst of new TLS
 /// connections (eg. 4,096 at once) did all of them in one call of seconds.
 /// The first request of each connection comes with the client's Finished,
@@ -145,6 +145,12 @@ const FILE_CHUNK: usize = 64 * 1024;
 /// call. Plain connections, the later handshake steps (the client's
 /// Finished) and TLS connections after their handshake do not count.
 const HANDSHAKES_PER_CALL: usize = 16;
+/// Most file bytes one connection reads in one `dox_run` call. A client
+/// that reads as fast as the loop writes (eg. a proxy on the same host)
+/// never fills its socket, so without it one big file would hold the loop
+/// until its end. Past it, the connection goes on in the next `dox_run`
+/// call (see `Core::again`), after the others had their turn.
+const FILE_TURN: u64 = 1 << 20;
 /// A file answer with gzip is read whole (Dart asks for it only below
 /// 64 KiB, see `NativeResponse.addFile`). A bigger one gets 404.
 const ZIP_FILE_MAX: u64 = 1 << 20;
@@ -222,9 +228,16 @@ impl FileSrc {
         );
         #[cfg(not(unix))]
         let path = std::path::Path::new(std::str::from_utf8(path).ok()?);
-        let mut file = std::fs::File::open(path).ok()?;
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        // a FIFO would block the open until a writer comes: O_NONBLOCK
+        // opens it at once, and the check below refuses it. A regular
+        // file reads the same with it.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+        let mut file = open.open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
-            return None; // eg. a folder opens on Unix
+            return None; // eg. a folder or a FIFO
         }
         if start > 0 {
             file.seek(SeekFrom::Start(start)).ok()?;
@@ -506,6 +519,14 @@ struct Conn {
     /// writes that wait: when they last made progress. No progress for
     /// [SEND_WAIT] closes the connection (HTTP and WebSocket).
     stuck: Option<Instant>,
+    /// HTTP/1.1 file bytes read so far (see [FILE_TURN])
+    file_read: u64,
+    /// the `Core::turn` of `turn_read`, and the file bytes read (both
+    /// protocols) when that turn began for this connection
+    turn: u64,
+    turn_read: u64,
+    /// in `Core::again`
+    again: bool,
 }
 
 /// What parsing the next request gave.
@@ -949,6 +970,10 @@ impl Conn {
             since: now,
             timer: None,
             stuck: None,
+            file_read: 0,
+            turn: 0,
+            turn_read: 0,
+            again: false,
         }
     }
 
@@ -1176,6 +1201,7 @@ impl Conn {
         }
         let k = f.left.min(FILE_CHUNK as u64) as usize;
         let whole = f.read(&mut self.wbuf, k);
+        self.file_read += k as u64;
         if whole && f.left > 0 {
             return;
         }
@@ -1854,6 +1880,14 @@ struct Core {
     touched: Vec<usize>,
     /// HTTPS: the certificate for new connections (see tls.rs)
     certs: Option<Arc<Certs>>,
+    /// connections with file bytes due that used up their [FILE_TURN]:
+    /// served again in the next `run`. No writable event would come: their
+    /// write buffer is empty.
+    again: Vec<usize>,
+    /// signing handshake steps in this `run` (see [HANDSHAKES_PER_CALL])
+    handshakes: usize,
+    /// counts the `run` calls (see [FILE_TURN])
+    turn: u64,
 }
 
 impl Core {
@@ -1900,6 +1934,9 @@ impl Core {
             dead: Vec::new(),
             touched: Vec::new(),
             certs: None,
+            again: Vec::new(),
+            handshakes: 0,
+            turn: 0,
         })
     }
 
@@ -2290,20 +2327,35 @@ impl Core {
         let written = c.written;
         let data = c.h2.as_ref().map_or(0, |h| h.data_sent);
         self.wpool.lend(&mut c.wbuf);
+        // the file bytes of this connection in this `run` (see FILE_TURN)
+        let file_read = |c: &Conn| c.file_read + c.h2.as_ref().map_or(0, |h| h.file_read);
+        if c.turn != self.turn {
+            c.turn = self.turn;
+            c.turn_read = file_read(c);
+        }
         loop {
+            let spent = file_read(c) - c.turn_read >= FILE_TURN;
             if let Some(h2) = c.h2.as_mut() {
-                h2.send(&mut c.wbuf, c.wpos, c.written, &mut c.marks);
-            } else {
+                if !spent {
+                    h2.send(&mut c.wbuf, c.wpos, c.written, &mut c.marks);
+                }
+            } else if !spent {
                 c.fill_file(&mut self.msgs);
             }
             if c.unsent() && !c.flush() {
                 self.kill(idx);
                 return;
             }
-            // all written, and more DATA (HTTP/2) or file bytes may go now.
-            // ponytail: a fast client gets a whole file in one turn, as a
-            // big whole answer does: the socket buffer bounds it.
+            // all written, and more DATA (HTTP/2) or file bytes may go now
             if c.pending() > 0 || !(c.h2.as_ref().is_some_and(|h| h.can_send()) || c.file_due()) {
+                break;
+            }
+            if file_read(c) - c.turn_read >= FILE_TURN {
+                // the others first: on in the next call
+                if !c.again {
+                    c.again = true;
+                    self.again.push(idx);
+                }
                 break;
             }
         }
@@ -2826,7 +2878,8 @@ impl Core {
     /// length, then the path. See lib.rs.
     fn file(&mut self, id: u64, status: u16, kind: u16, lines: &[u8], body: &[u8]) {
         if body.len() < 24 {
-            return;
+            // a broken record: the request still gets an answer
+            return self.answer(id, 500, 0, b"", b"");
         }
         let word = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
         let (sid, start, len) = (word(0), word(8), word(16));
@@ -3135,7 +3188,6 @@ impl Core {
             self.accept_all();
         }
         let mut n = 0;
-        let mut handshakes = 0;
         // each connection gets one turn per call. One queued again in this
         // call (eg. a WebSocket with more frames) waits for the next call,
         // so Dart gets the requests of the others first.
@@ -3192,11 +3244,10 @@ impl Core {
             // flight is not sent yet. The turn that brings the client's
             // Finished (often with the first request) is cheap and is
             // never held back, else that request waits for the burst.
-            if c.tls
-                .as_ref()
-                .is_some_and(|t| t.sent == 0 && t.conn.is_handshaking())
-            {
-                if handshakes == HANDSHAKES_PER_CALL {
+            let signs = c.tls.as_ref().is_some_and(|t| t.may_sign());
+            let sent = c.tls.as_ref().map_or(0, |t| t.sent);
+            if signs {
+                if self.handshakes == HANDSHAKES_PER_CALL {
                     // the next call (see HANDSHAKES_PER_CALL). It stays
                     // queued, so its timers and the connection count are
                     // as before.
@@ -3204,7 +3255,7 @@ impl Core {
                     self.ready.push_back(idx);
                     continue;
                 }
-                handshakes += 1;
+                self.handshakes += 1;
             }
             let lent = c.lend(&mut self.scratch);
             // parse writes too (eg. HTTP/2 SETTINGS and WINDOW_UPDATE)
@@ -3240,6 +3291,12 @@ impl Core {
                 self.arm_timer(idx); // `Due::Gone`, `Due::Body` or `Due::H2Body`
             }
             self.service(idx);
+            if signs
+                && let Some(t) = self.conns.get_mut(idx).and_then(|c| c.tls.as_mut())
+                && t.sent > sent
+            {
+                t.flights += 1; // see `Tls::may_sign`
+            }
             if more {
                 self.queue(idx); // TLS read budget used up: the next call reads on
             }
@@ -3307,11 +3364,13 @@ impl Core {
 
     /// true when Dart has something to do
     fn has_work(&self) -> bool {
-        !self.ready.is_empty() || self.accept || !self.msgs.buf.is_empty()
+        !self.ready.is_empty() || self.accept || !self.msgs.buf.is_empty() || !self.again.is_empty()
     }
 
     /// One turn for Dart: see `dox_run`.
     fn run(&mut self, out: &[u8], inb: &mut [u8], budget_us: i64) -> Result<usize, usize> {
+        self.handshakes = 0;
+        self.turn += 1;
         self.update_clock();
         self.take_zipped();
         if !out.is_empty() {
@@ -3319,10 +3378,17 @@ impl Core {
         }
         self.run_timers();
         self.wait(Some(Duration::ZERO));
+        for idx in std::mem::take(&mut self.again) {
+            if let Some(c) = self.conns.get_mut(idx) {
+                c.again = false;
+                self.service(idx);
+            }
+        }
+        self.kill_dead();
         let mut got = self.fill(inb);
         if got == Ok(0) && budget_us > 0 {
             let mut wait = Duration::from_micros(budget_us as u64);
-            if !self.ready.is_empty() {
+            if !self.ready.is_empty() || !self.again.is_empty() {
                 wait = Duration::ZERO; // a connection waits for its next turn
             }
             if let Some(t) = self.next_timer() {
@@ -4719,10 +4785,21 @@ pub mod fuzz {
             std::collections::HashSet::new(),
             std::collections::HashSet::new(),
         );
+        let file = fuzz_file();
         let answer_one = |h2: &mut H2, seq: u32, w: &mut Vec<u8>| {
             let size = answer.unwrap();
             let body = vec![b'x'; size];
-            if seq.is_multiple_of(2) {
+            if seq % 3 == 2 {
+                // a file answer: whole, or (every other one) one that is
+                // shorter than its length, so the stream is reset
+                let start = if seq % 6 == 2 {
+                    0
+                } else {
+                    FUZZ_FILE - size / 2
+                };
+                let src = FileSrc::open(file.as_bytes(), start as u64, size as u64, seq.into());
+                h2.file(seq, 200, b"", src.expect("the fuzz file"), date, w);
+            } else if seq.is_multiple_of(2) {
                 h2.answer(seq, 200, b"X-A: 1\r\n", &body, date, w);
             } else if h2.start(seq, 200, b"", u64::from(seq), &body[..size / 3], date, w) {
                 let trailers: &[u8] = if seq % 4 == 3 {
@@ -4809,6 +4886,9 @@ pub mod fuzz {
                     h2.gone.clear();
                     h2.gone_streams.clear();
                     h2.expired_streams.clear();
+                    for (_, code) in h2.files_done.drain(..) {
+                        assert!(code <= FILE_FAILED);
+                    }
                 }
                 c.paused = false;
                 if need == 0 && (seen.recs.len(), c.rpos) == before {
@@ -4980,6 +5060,19 @@ pub mod fuzz {
             step: 64,
         };
         assert_eq!(tls_feed(&mut whole), tls_feed(&mut parts));
+    }
+
+    /// the size of the file of the file answers of [h2_conn]
+    const FUZZ_FILE: usize = 256 * 1024;
+
+    /// The path of a file of [FUZZ_FILE] bytes, made once.
+    fn fuzz_file() -> &'static str {
+        static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("dox-fuzz-{}", std::process::id()));
+            std::fs::write(&path, vec![b'f'; FUZZ_FILE]).unwrap();
+            path.to_str().unwrap().to_owned()
+        })
     }
 
     pub fn h2_conn(data: &[u8]) {

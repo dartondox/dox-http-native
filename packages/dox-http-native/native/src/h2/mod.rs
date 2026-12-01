@@ -272,6 +272,8 @@ pub(crate) struct H2 {
     window: i64,
     /// DATA bytes sent so far: the progress that counts when blocked
     pub(crate) data_sent: u64,
+    /// file bytes read so far (see `FILE_TURN` in run.rs)
+    pub(crate) file_read: u64,
     /// the connection receive window left
     recv: i64,
     /// a header block that waits for CONTINUATION: (stream id,
@@ -422,6 +424,7 @@ impl H2 {
             peer_window: DEFAULT_WINDOW,
             window: DEFAULT_WINDOW,
             data_sent: 0,
+            file_read: 0,
             recv: CONN_WINDOW,
             block: None,
             seen: 0,
@@ -1903,6 +1906,7 @@ impl H2 {
                 frame::write_head(out, frame::DATA, flags, id, k);
                 let sid = f.sid;
                 let whole = f.read(out, k);
+                self.file_read += k as u64;
                 if !whole || f.left == 0 {
                     // all read, or the file is shorter than it was
                     s.rare.as_mut().unwrap().file = None;

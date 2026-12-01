@@ -18,8 +18,9 @@ final List<String> ends = <String>[];
 
 /// `/file?name=&start=&length=` sends that part of the file with
 /// [NativeResponse.addFile] (206 with `content-range` when `start` is
-/// given), `/stream?name=` the whole file with `addStream` (the same
-/// headers), anything else
+/// given), `/late?...` the same after the client reset the stream,
+/// `/buffered206?name=` the first 1000 bytes as a buffered 206, `/stream?name=`
+/// the whole file with `addStream` (the same headers), anything else
 /// its path.
 Future<void> handle(HttpRequest req) async {
   NativeResponse res = req.response as NativeResponse;
@@ -30,6 +31,18 @@ Future<void> handle(HttpRequest req) async {
     return res.end();
   }
   String path = '${dir.path}/$name';
+  if (req.uri.path == '/late') {
+    // the client resets the stream first, then the file goes
+    await res.gone.timeout(const Duration(seconds: 5));
+  }
+  if (req.uri.path == '/buffered206') {
+    // the old path: a part of the file as a buffered body
+    res.headers.contentType = ContentType.text;
+    res.statusCode = HttpStatus.partialContent;
+    res.headers.set(HttpHeaders.contentRangeHeader, 'bytes 0-999/3300');
+    res.add(File(path).readAsBytesSync().sublist(0, 1000));
+    return res.end();
+  }
   if (req.uri.path == '/stream') {
     res.headers.contentType = ContentType.text;
     res.headers.set(HttpHeaders.etagHeader, '"v1"');
@@ -329,6 +342,91 @@ void main() {
     } finally {
       server.autoCompress = false;
     }
+  });
+
+  test('206 is never gzipped: file and buffered answers', () async {
+    server.autoCompress = true;
+    try {
+      String accept = 'accept-encoding: gzip\r\n';
+      List<int> want = File('${dir.path}/small.txt').readAsBytesSync();
+      for (String path in <String>[
+        '/file?name=small.txt&start=0&length=1000',
+        '/buffered206?name=small.txt',
+      ]) {
+        (String, List<int>) got = await raw(server.port, path, extra: accept);
+        expect(got.$1, startsWith('HTTP/1.1 206'));
+        expect(got.$1, isNot(contains('content-encoding')), reason: path);
+        expect(got.$2, want.sublist(0, 1000), reason: path);
+      }
+    } finally {
+      server.autoCompress = false;
+    }
+  });
+
+  test('HTTP/2: a reset before addFile frees the stream slot', () async {
+    NativeHttpServer one = await NativeHttpServer.bind(
+      0,
+      address: '127.0.0.1',
+      http2: true,
+      maxConcurrentStreams: 1,
+    );
+    one.listen(handle);
+    ClientTransportConnection c = ClientTransportConnection.viaSocket(
+      await Socket.connect('127.0.0.1', one.port),
+    );
+    ClientTransportStream s = c.makeRequest(<Header>[
+      Header.ascii(':method', 'GET'),
+      Header.ascii(':scheme', 'http'),
+      Header.ascii(':path', '/late?name=big.bin&length=3000000'),
+      Header.ascii(':authority', 'a'),
+    ], endStream: true);
+    s.incomingMessages.listen(null, onError: (_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    s.terminate();
+    await endsReach(1);
+    expect(ends, <String>['HttpException']);
+    // the only slot is free again: a new request on the same connection
+    expect(await h2get(c, '/again'), utf8.encode('/again'));
+    await c.finish();
+    await one.close(force: true);
+  });
+
+  test('HTTP/2: a reset mid-file fails the Future', () async {
+    ClientTransportConnection c = ClientTransportConnection.viaSocket(
+      await Socket.connect('127.0.0.1', server.port),
+    );
+    ClientTransportStream s = c.makeRequest(<Header>[
+      Header.ascii(':method', 'GET'),
+      Header.ascii(':scheme', 'http'),
+      Header.ascii(':path', '/file?name=big.bin&length=3000000'),
+      Header.ascii(':authority', 'a'),
+    ], endStream: true);
+    Completer<void> data = Completer<void>();
+    s.incomingMessages.listen((StreamMessage m) {
+      if (m is DataStreamMessage && !data.isCompleted) data.complete();
+    }, onError: (_) {});
+    await data.future;
+    s.terminate();
+    await endsReach(1);
+    expect(ends, <String>['HttpException']);
+    await c.finish();
+  });
+
+  test('a server closed mid-file fails the Future', () async {
+    NativeHttpServer other = await NativeHttpServer.bind(
+      0,
+      address: '127.0.0.1',
+    );
+    other.listen(handle);
+    Socket s = await Socket.connect('127.0.0.1', other.port);
+    // a 3 MB file to a client that does not read: it waits mid-file
+    s.write('GET /file?name=big.bin&length=3000000 HTTP/1.1\r\n\r\n');
+    StreamIterator<List<int>> input = StreamIterator<List<int>>(s);
+    await input.moveNext();
+    await other.close(force: true);
+    await endsReach(1);
+    expect(ends, <String>['HttpException']);
+    s.destroy();
   });
 
   test('addFile after a body or a flush throws', () async {

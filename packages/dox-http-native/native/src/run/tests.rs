@@ -116,12 +116,15 @@ fn file_body(sid: u64, start: u64, len: u64, name: &str) -> Vec<u8> {
 }
 
 /// `/f/<start>/<len>/<name>`: a file answer (kind 11) of the test file
-/// `name`, stream id = request id. `/fz/...`: the same with gzip.
+/// `name`, stream id = request id. `/fz/...`: the same with gzip,
+/// `/f304/...` with status 304.
 fn file_answer(r: &Rec, t: &str, out: &mut Vec<u8>) {
     let p: Vec<&str> = t.splitn(5, '/').collect();
     let (start, len) = (p[2].parse().unwrap(), p[3].parse().unwrap());
     let body = file_body(r.id, start, len, p[4]);
-    if p[1] == "fz" {
+    if p[1] == "f304" {
+        ans(out, r.id, 304, 11, b"etag: \"1\"\r\n", &body);
+    } else if p[1] == "fz" {
         let kind = 11 | 0x100 | (1 << 12);
         ans(out, r.id, 200, kind, b"content-encoding: gzip\r\n", &body);
     } else {
@@ -190,7 +193,9 @@ fn app(r: &Rec, out: &mut Vec<u8>) {
                 ans(out, r.id, 0, 8, trailers, b"");
             }
             "/large" => ans(out, r.id, 200, 0, b"", &vec![b'x'; 8 << 20]),
-            t if t.starts_with("/f/") || t.starts_with("/fz/") => file_answer(r, t, out),
+            t if t.starts_with("/f/") || t.starts_with("/fz/") || t.starts_with("/f304/") => {
+                file_answer(r, t, out)
+            }
             "/zip" => ans(
                 out,
                 r.id,
@@ -2872,13 +2877,16 @@ fn tls_records_without_plain_text_do_not_hold_the_loop() {
     };
     step(&mut core, &mut inb, "flood");
     step(&mut core, &mut inb, "other");
-    // the flood connection: the one with a partial head
-    let flood = core
-        .conns
-        .iter()
-        .find(|(_, c)| c.rlen > 0)
-        .map(|(i, _)| i)
-        .unwrap();
+    // the flood connection: the one with a partial head. The client
+    // wrote it; under load the server may read it some turns later.
+    let end = Instant::now() + Duration::from_secs(5);
+    let flood = loop {
+        if let Some((i, _)) = core.conns.iter().find(|(_, c)| c.rlen > 0) {
+            break i;
+        }
+        assert!(Instant::now() < end, "no partial head");
+        turn(&mut core, &mut inb, &mut out, 1000);
+    };
     // both wait in their sockets, then one call
     let end = Instant::now() + Duration::from_secs(5);
     let mut got = String::new();
@@ -3554,4 +3562,255 @@ fn tls_handshakes_per_call_are_limited() {
         calls <= NEW.div_ceil(HANDSHAKES_PER_CALL) + 2,
         "{calls} calls"
     );
+}
+
+/// A client that reads all at once never fills its socket: one `service`
+/// call still reads at most FILE_TURN (and one part) of a file, and the
+/// connection goes on in the next calls. Another connection's request
+/// comes in between.
+#[test]
+fn file_answer_does_not_hold_the_loop() {
+    let data = test_file("turn.bin", 8 << 20);
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut a = connect(port);
+    a.write_all(b"GET /x HTTP/1.1\r\n\r\n").unwrap();
+    let r = collect(&mut core, &mut inb, 1).pop().unwrap();
+    let mut b = connect(port);
+    accept(&mut core, &mut inb, 2);
+    let reader = std::thread::spawn(move || read_answer(&mut a, true).1);
+    let mut out = Vec::new();
+    ans(
+        &mut out,
+        r.id,
+        200,
+        11,
+        b"",
+        &file_body(r.id, 0, 8 << 20, "turn.bin"),
+    );
+    let idx = (r.id >> 32) as usize;
+    let read = |core: &Core| core.conns.get(idx).map_or(u64::MAX, |c| c.file_read);
+    core.run(&out, &mut inb, 0).unwrap();
+    let mut before = read(&core);
+    b.write_all(b"GET /other HTTP/1.1\r\n\r\n").unwrap();
+    let (mut calls, mut other_at) = (0, None);
+    while !reader.is_finished() {
+        let n = core.run(&[], &mut inb, 0).unwrap();
+        calls += 1;
+        let now = read(&core);
+        if now != u64::MAX {
+            assert!(
+                now - before <= FILE_TURN + FILE_CHUNK as u64,
+                "{}",
+                now - before
+            );
+            before = now;
+        }
+        if other_at.is_none() && records(&inb[..n]).iter().any(|r| r.target == "/other") {
+            other_at = Some(now);
+        }
+    }
+    assert!(reader.join().unwrap() == data);
+    assert!(calls >= (8 << 20) / FILE_TURN as usize, "{calls} calls");
+    // the other request came while the file still went out
+    assert!(other_at.expect("the other request") < 8 << 20);
+}
+
+/// A FIFO (it would block the open), a folder and a start past the end.
+/// The first two get 404 before any head. Past the end, the head is out
+/// and the connection is cut, like any file that is shorter than it was.
+#[test]
+fn file_answer_odd_paths() {
+    let dir = file_dir();
+    #[cfg(unix)]
+    {
+        let fifo = dir.join("fifo");
+        let _ = std::fs::remove_file(&fifo);
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    test_file("eof.bin", 100);
+    let (port, log) = serve(limits());
+    let mut s = connect(port);
+    let mut paths = vec!["/f/0/10/folder"];
+    if cfg!(unix) {
+        paths.push("/f/0/10/fifo");
+    }
+    for path in &paths {
+        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, _) = read_answer(&mut s, true);
+        assert!(head.starts_with("HTTP/1.1 404"), "{path}: {head}");
+    }
+    let got = send(port, b"GET /f/500/10/eof.bin HTTP/1.1\r\n\r\n");
+    assert!(
+        got.contains("content-length: 10\r\n") && got.ends_with("\r\n\r\n"),
+        "{got:?}"
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.code == FILE_FAILED)
+        .count()
+        < paths.len() + 1
+    {
+        assert!(Instant::now() < end, "each one failed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 304 with a file: the head only, no length, the connection goes on
+/// (HTTP/1.1 and HTTP/2). A broken kind 11 record (too short) gets 500.
+#[test]
+fn file_answer_304_and_a_broken_record() {
+    test_file("304.bin", 1000);
+    let (port, _) = serve(limits());
+    let mut s = connect(port);
+    s.write_all(b"GET /f304/0/1000/304.bin HTTP/1.1\r\n\r\n")
+        .unwrap();
+    let (head, body) = read_answer(&mut s, true);
+    assert!(
+        head.starts_with("HTTP/1.1 304") && !head.contains("content-length"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+    s.write_all(b"GET /next HTTP/1.1\r\n\r\n").unwrap();
+    assert_eq!(read_answer(&mut s, true).1, b"/next");
+    let mut h = connect(port);
+    h2_start(&mut h);
+    h2_get(&mut h, 1, "GET", "/f304/0/1000/304.bin");
+    let got = h2_read(&mut h, 1);
+    assert_eq!(
+        (got[&1].status, got[&1].length, got[&1].body.len()),
+        (304, None, 0)
+    );
+
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    s.write_all(b"GET /x HTTP/1.1\r\n\r\n").unwrap();
+    let r = collect(&mut core, &mut inb, 1).pop().unwrap();
+    let mut out = Vec::new();
+    ans(&mut out, r.id, 200, 11, b"", &[0u8; 23]);
+    core.run(&out, &mut inb, 0).unwrap();
+    let (head, _) = read_answer(&mut s, true);
+    assert!(head.starts_with("HTTP/1.1 500"), "{head}");
+}
+
+/// HTTP/2: the client lowers SETTINGS_INITIAL_WINDOW_SIZE to 0 in the
+/// middle of a file (the stream window goes below 0), then gives a
+/// WINDOW_UPDATE: the file still comes whole.
+#[test]
+fn file_answer_http2_window_lowered_mid_file() {
+    use crate::h2::frame;
+    let data = test_file("h2-win.bin", 300_000);
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    socket2::SockRef::from(&s)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    h2_start(&mut s);
+    h2_get(&mut s, 1, "GET", "/x");
+    let r = collect(&mut core, &mut inb, 1).pop().unwrap();
+    let mut out = Vec::new();
+    ans(
+        &mut out,
+        r.id,
+        200,
+        11,
+        b"",
+        &file_body(r.id, 0, 300_000, "h2-win.bin"),
+    );
+    core.run(&out, &mut inb, 0).unwrap();
+    for _ in 0..20 {
+        core.run(&[], &mut inb, 0).unwrap();
+    }
+    let mut set = Vec::new();
+    set.extend_from_slice(&4u16.to_be_bytes());
+    set.extend_from_slice(&0u32.to_be_bytes());
+    let mut msg = Vec::new();
+    frame::write(&mut msg, frame::SETTINGS, 0, 0, &set);
+    frame::write_window(&mut msg, 1, 300_000);
+    s.write_all(&msg).unwrap();
+    let reader = std::thread::spawn(move || h2_read(&mut s, 1));
+    while !reader.is_finished() {
+        core.run(&[], &mut inb, 0).unwrap();
+    }
+    let got = reader.join().unwrap();
+    assert!(got[&1].body == data && got[&1].reset.is_none());
+}
+
+/// A key exchange group the server does not have: its share is junk.
+#[derive(Debug)]
+struct Unknown;
+
+impl rustls::crypto::SupportedKxGroup for Unknown {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        Ok(Box::new(Unknown))
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::FFDHE2048
+    }
+}
+
+impl rustls::crypto::ActiveKeyExchange for Unknown {
+    fn complete(self: Box<Self>, _: &[u8]) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        Err(rustls::Error::General("never".into()))
+    }
+    fn pub_key(&self) -> &[u8] {
+        &[1; 256]
+    }
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::FFDHE2048
+    }
+}
+
+/// HelloRetryRequest: the server's first flight does not sign, so the
+/// connection still counts for HANDSHAKES_PER_CALL on its next step.
+#[test]
+fn tls_hello_retry_still_counts_as_signing() {
+    let (mut core, port) = tls_core(Limits {
+        http2: false,
+        ..limits()
+    });
+    let mut inb = vec![0u8; 1 << 18];
+    // the client's key share is for a group the server does not have
+    // (FFDHE2048), so the server asks again for X25519
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(CA).unwrap())
+        .unwrap();
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![&Unknown, rustls::crypto::ring::kx_group::X25519];
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut c = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+    let mut raw = connect(port);
+    let mut hello = Vec::new();
+    c.write_tls(&mut hello).unwrap();
+    raw.write_all(&hello).unwrap();
+    accept(&mut core, &mut inb, 1);
+    let end = Instant::now() + Duration::from_secs(5);
+    let t = loop {
+        core.run(&[], &mut inb, 0).unwrap();
+        let t = core.conns.iter().next().unwrap().1.tls.as_ref().unwrap();
+        if t.sent > 0 {
+            break t;
+        }
+        assert!(Instant::now() < end, "no flight");
+    };
+    assert_eq!(
+        t.conn.handshake_kind(),
+        Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
+    );
+    assert_eq!(t.flights, 1);
+    assert!(t.may_sign(), "the next step signs");
 }
