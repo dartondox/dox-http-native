@@ -653,7 +653,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   void _deliverWs() {
     _wsDeliveryQueued = false;
     try {
-      // a listener can not add here: new events come with the next batch
+      // new messages come with the next batch. A listener that closes the
+      // server adds closes here: the loop reads the length again.
       for (int i = 0; i < _wsTo.length; i++) {
         _wsTo[i].deliver(_wsEvents[i]);
       }

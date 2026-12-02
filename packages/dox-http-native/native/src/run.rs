@@ -1266,8 +1266,9 @@ impl Read for WsIo<'_> {
         };
         // a short read: the socket is empty now. New bytes give a new edge,
         // so no extra read that ends in WouldBlock (like `Conn::read`). Not
-        // on TLS: rustls may have read only a part of it.
-        if k > 0 && k < max && !self.hup && self.tls.is_none() {
+        // on TLS: rustls may have read only a part of it. Not on Windows:
+        // mio there asks for new events only after a WouldBlock.
+        if k > 0 && k < max && !self.hup && self.tls.is_none() && !cfg!(windows) {
             self.drained = true;
         }
         self.left -= k;
@@ -1454,7 +1455,13 @@ impl Conn {
                     // a short read: the socket is empty now. New bytes give
                     // a new edge, so no extra read that ends in WouldBlock.
                     // Not on TLS: rustls may have read only a part of it.
-                    if self.rlen < self.rbuf.len() && !self.hup && self.tls.is_none() {
+                    // Not on Windows: mio there asks for new events only
+                    // after a WouldBlock, so the socket would hang.
+                    if self.rlen < self.rbuf.len()
+                        && !self.hup
+                        && self.tls.is_none()
+                        && !cfg!(windows)
+                    {
                         return true;
                     }
                 }
