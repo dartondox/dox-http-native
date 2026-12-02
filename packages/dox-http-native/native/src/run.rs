@@ -1774,6 +1774,10 @@ impl Conn {
         };
         render(&mut out, status, b"", b"", date, w);
         self.slots.push_back(Slot {
+            // after the last seq, so the seqs stay in order for `slot`
+            // (also across a wrap). The connection closes: no request
+            // gets this seq on it.
+            seq: self.slots.back().map_or(0, |s| s.seq.wrapping_add(1)),
             out,
             done: true,
             answered: true,
