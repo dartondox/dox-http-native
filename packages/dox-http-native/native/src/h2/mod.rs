@@ -1439,7 +1439,10 @@ impl H2 {
         // no body limit for gRPC: a frame bigger than the limit streams.
         // So does one that the cap of buffered bodies would refuse: a
         // streamed body never counts against it.
-        let cap = self.max_body.max(self.max_multipart).saturating_mul(BODY_STREAMS_CAP);
+        let cap = self
+            .max_body
+            .max(self.max_multipart)
+            .saturating_mul(BODY_STREAMS_CAP);
         if !r.streamed || r.taken > 0 || h.len > r.max || self.buffered + h.len > cap {
             return false;
         }
