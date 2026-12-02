@@ -3611,7 +3611,8 @@ fn file_answer_does_not_hold_the_loop() {
         }
     }
     assert!(reader.join().unwrap() == data);
-    assert!(calls >= (8 << 20) / FILE_TURN as usize, "{calls} calls");
+    // the first call of the answer is not in `calls`
+    assert!(calls + 1 >= (8 << 20) / FILE_TURN as usize, "{calls} calls");
     // the other request came while the file still went out
     assert!(other_at.expect("the other request") < 8 << 20);
 }
@@ -3819,6 +3820,8 @@ fn tls_hello_retry_still_counts_as_signing() {
 /// the end records of file answers (STREAM_GONE) still come back within a
 /// few calls: they are never starved by the requests. 20 clients each
 /// pipeline many requests and read all answers.
+// other systems read on the pool, so nothing is there in the same call
+#[cfg(target_os = "linux")]
 #[test]
 fn file_ends_are_not_starved_by_new_requests() {
     test_file("tiny.bin", 100);
@@ -3879,6 +3882,8 @@ fn file_ends_are_not_starved_by_new_requests() {
 /// 48 downloads that never end, to clients that read fast. Each one that
 /// waits for its next turn (`Conn::again`) moves in the very next call, and
 /// by at most its share. A plain HTTP/2 answer does not wait for them.
+// other systems read on the pool, so nothing is there in the same call
+#[cfg(target_os = "linux")]
 #[test]
 fn endless_downloads_all_move_in_each_call() {
     use crate::h2::frame;
@@ -3933,7 +3938,7 @@ fn endless_downloads_all_move_in_each_call() {
         let before: Vec<(usize, u64, bool)> = core
             .conns
             .iter()
-            .map(|(i, c)| (i, c.file_read, c.again))
+            .map(|(i, c)| (i, c.file_read, c.again != 0))
             .collect();
         let n = core.run(&out, &mut inb, 0).unwrap();
         out.clear();
@@ -3950,7 +3955,10 @@ fn endless_downloads_all_move_in_each_call() {
             let k = c.file_read - read;
             assert!(!again || k > 0, "connection {i} waited, and got no turn");
             assert!(k <= FILE_TURN + FILE_CHUNK as u64, "{k}");
-            assert!(plain_conn != Some(i) || !c.again, "a plain answer waits");
+            assert!(
+                plain_conn != Some(i) || c.again == 0,
+                "a plain answer waits"
+            );
         }
         let waited = before.iter().filter(|b| b.2).count();
         most = most.max(waited);
@@ -3960,6 +3968,67 @@ fn endless_downloads_all_move_in_each_call() {
     }
     assert!(full >= 20, "{full} calls with many waiting, {most} at most");
     plain.join().unwrap();
+}
+
+/// A message made in a call goes out in that call, next to the requests:
+/// a call carries only messages when some had no room in the one before.
+// other systems read on the pool, so nothing is there in the same call
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_with_room_does_not_delay_requests() {
+    test_file("room.bin", 100);
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 17];
+    let mut a = connect(port);
+    a.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+    let r = collect(&mut core, &mut inb, 1).pop().unwrap();
+    let mut b = connect(port);
+    accept(&mut core, &mut inb, 2);
+    b.write_all(b"GET /b HTTP/1.1\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut out = Vec::new();
+    let body = file_body(r.id, 0, 100, "room.bin");
+    ans(&mut out, r.id, 200, 11, b"", &body);
+    let n = core.run(&out, &mut inb, 0).unwrap();
+    let kinds: Vec<_> = records(&inb[..n]).iter().map(|r| r.kind()).collect();
+    assert_eq!(kinds, [0, 5]);
+}
+
+/// An entry of `Core::again` that is left from a closed connection gives
+/// the next connection with that index no second entry.
+// other systems read on the pool, so nothing is there in the same call
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stale_again_entry_gives_no_second_one() {
+    let f = std::fs::File::create(file_dir().join("stale.bin")).unwrap();
+    f.set_len(1 << 40).unwrap(); // sparse
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 17];
+    let mut s = connect(port);
+    s.write_all(b"GET /x HTTP/1.1\r\n\r\n").unwrap();
+    let r = collect(&mut core, &mut inb, 1).pop().unwrap();
+    std::thread::spawn(move || {
+        let mut b = vec![0u8; 1 << 18];
+        while matches!(s.read(&mut b), Ok(k) if k > 0) {}
+    });
+    let mut out = Vec::new();
+    let body = file_body(r.id, 0, 1 << 40, "stale.bin");
+    ans(&mut out, r.id, 200, 11, b"", &body);
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut waited = 0;
+    while waited < 20 {
+        assert!(Instant::now() < end, "waited {waited} times");
+        core.run(&out, &mut inb, 0).unwrap();
+        out.clear();
+        assert!(core.again.len() <= 1, "{:?}", core.again);
+        if let Some(&(idx, turn)) = core.again.first() {
+            waited += 1;
+            // what a closed connection with this index left behind
+            core.again.push((idx, turn - 1));
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// Under a load that fills `inb`, messages and requests of any size (also

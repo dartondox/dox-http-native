@@ -153,6 +153,13 @@ impl Stream {
         self.rare.as_mut()?.file.as_deref_mut()
     }
 
+    /// the pool reads its file now
+    pub(crate) fn reading(&self) -> bool {
+        self.rare
+            .as_ref()
+            .is_some_and(|r| r.file.as_ref().is_some_and(|f| f.waits))
+    }
+
     /// body bytes not sent yet: in memory, or still in the file
     pub(crate) fn left(&self) -> usize {
         let file = self.rare.as_ref().and_then(|r| r.file.as_ref());

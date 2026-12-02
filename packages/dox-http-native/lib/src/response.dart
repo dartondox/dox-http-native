@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dox_http_native/src/file.dart';
 import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/request.dart';
 import 'package:dox_http_native/src/server.dart';
@@ -470,7 +471,19 @@ class NativeResponse implements HttpResponse {
   /// body is buffered and gzipped, a bigger one is streamed as is). So
   /// replacing `addStream(file.openRead(...))` with this keeps the bytes
   /// on the wire.
-  Future<void> addFile(String path, {int start = 0, required int length}) {
+  Future<void> addFile(String path, {int start = 0, required int length}) =>
+      _addFile(path, start, length);
+
+  /// Like [addFile], with a file that is open already.
+  Future<void> addOpened(NativeFile file, {int start = 0, int? length}) =>
+      _addFile(file.path, start, length ?? file.length - start, file);
+
+  Future<void> _addFile(
+    String path,
+    int start,
+    int length, [
+    NativeFile? opened,
+  ]) {
     if (_closed) throw StateError('StreamSink is closed');
     if (headers.sent || _size > 0 || _source != null) {
       throw StateError('addFile: the response has a body already');
@@ -487,7 +500,7 @@ class NativeResponse implements HttpResponse {
     _filePath = path;
     // also when the client is gone: each answer goes to Rust (it frees an
     // HTTP/2 stream slot), and Rust says it is gone (STREAM_GONE 0)
-    server.sendFile(_request, this, path, start, length);
+    server.sendFile(_request, this, path, start, length, opened);
     headers.sent = true;
     return file.future;
   }

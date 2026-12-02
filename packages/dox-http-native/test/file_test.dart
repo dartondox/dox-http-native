@@ -480,4 +480,135 @@ void main() {
     expect(await error.future, isA<StateError>());
     await s.close(force: true);
   });
+
+  group('NativeFile', () {
+    Future<(String, List<int>)> send(
+      Future<void> Function(NativeResponse res) answer, {
+      String headers = '',
+      bool gzip = false,
+    }) async {
+      NativeHttpServer s = await NativeHttpServer.bind(0, address: '127.0.0.1');
+      s.autoCompress = gzip;
+      s.listen((HttpRequest req) => answer(req.response as NativeResponse));
+      Socket c = await Socket.connect('127.0.0.1', s.port);
+      c.write('GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n$headers\r\n');
+      List<int> all = <int>[for (List<int> part in await c.toList()) ...part];
+      await s.close(force: true);
+      int at = latin1.decode(all).indexOf('\r\n\r\n');
+      return (latin1.decode(all.sublist(0, at)), all.sublist(at + 4));
+    }
+
+    test('opens a file with its size and change time', () async {
+      File f = File('${dir.path}/opened.txt')..writeAsStringSync('hello');
+      NativeFile file = (await NativeFile.open(<String>[f.path]))!;
+      expect(file.length, 5);
+      expect(
+        file.modified.difference(f.lastModifiedSync()).inSeconds.abs(),
+        lessThan(2),
+      );
+      expect(file.path, f.path);
+      file.close();
+      file.close(); // twice is fine
+      expect(file.take, throwsStateError);
+    });
+
+    test('a missing file, a folder and a NUL give null', () async {
+      expect(await NativeFile.open(<String>['${dir.path}/no.txt']), isNull);
+      expect(await NativeFile.open(<String>[dir.path]), isNull);
+      expect(await NativeFile.open(<String>['${dir.path}/a\x00b']), isNull);
+    });
+
+    test('opens the first of the other paths that is there', () async {
+      String a = '${dir.path}/pick.js';
+      File(a).writeAsStringSync('plain');
+      File('$a.gz').writeAsStringSync('packed');
+      NativeFile f = (await NativeFile.open(<String>[a, '$a.br', '$a.gz']))!;
+      expect((f.path, f.length), ('$a.gz', 6));
+      f.close();
+      // the first path must be there
+      File(a).deleteSync();
+      expect(await NativeFile.open(<String>[a, '$a.gz']), isNull);
+    });
+
+    test('a file that can not be opened throws', () async {
+      File f = File('${dir.path}/denied.txt')..writeAsStringSync('x');
+      Process.runSync('chmod', <String>['000', f.path]);
+      await expectLater(
+        () async => NativeFile.open(<String>[f.path]),
+        throwsA(isA<FileSystemException>()),
+      );
+    }, skip: Platform.isWindows || Platform.environment['USER'] == 'root');
+
+    for (int size in <int>[0, 10, 65536, 65537, 3000000]) {
+      test('sends $size bytes, whole and in part', () async {
+        List<int> data = List<int>.generate(size, (int i) => (i * 7) & 255);
+        File f = File('${dir.path}/send-$size')..writeAsBytesSync(data);
+        for (bool read in <bool>[true, false]) {
+          var (_, List<int> whole) = await send((NativeResponse res) async {
+            await res.addOpened(
+              (await NativeFile.open(<String>[f.path], read: read))!,
+            );
+          });
+          expect(whole, data);
+        }
+        if (size < 10) return;
+        var (_, List<int> part) = await send((NativeResponse res) async {
+          NativeFile file = (await NativeFile.open(<String>[f.path]))!;
+          await res.addOpened(file, start: 3, length: size - 5);
+        });
+        expect(part, data.sublist(3, size - 2));
+      });
+    }
+
+    test('gzip of an opened file', () async {
+      List<int> data = utf8.encode('hello ' * 500);
+      File f = File('${dir.path}/zip.txt')..writeAsBytesSync(data);
+      var (String head, List<int> body) = await send(
+        (NativeResponse res) async {
+          res.headers.contentType = ContentType.text;
+          await res.addOpened((await NativeFile.open(<String>[f.path]))!);
+        },
+        headers: 'Accept-Encoding: gzip\r\n',
+        gzip: true,
+      );
+      expect(head.toLowerCase(), contains('content-encoding: gzip'));
+      expect(gzip.decode(body), data);
+      // not read with the open: sent as it is, with no gzip
+      (head, body) = await send(
+        (NativeResponse res) async {
+          res.headers.contentType = ContentType.text;
+          NativeFile file = (await NativeFile.open(<String>[
+            f.path,
+          ], read: false))!;
+          await res.addOpened(file);
+        },
+        headers: 'Accept-Encoding: gzip\r\n',
+        gzip: true,
+      );
+      expect(head.toLowerCase(), isNot(contains('content-encoding')));
+      expect(body, data);
+    });
+
+    test('many opens at once', () async {
+      for (int i = 0; i < 300; i++) {
+        File('${dir.path}/m$i').writeAsStringSync('$i');
+      }
+      List<NativeFile?> all = await Future.wait(<Future<NativeFile?>>[
+        for (int i = 0; i < 300; i++)
+          Future<NativeFile?>.value(
+            NativeFile.open(<String>['${dir.path}/m$i'], folder: dir.path),
+          ),
+      ]);
+      for (int i = 0; i < 300; i++) {
+        expect(all[i]!.length, '$i'.length);
+        all[i]!.close();
+      }
+    });
+
+    test('the number of threads is checked', () {
+      expect(() => NativeFile.threads = 0, throwsRangeError);
+      expect(() => NativeFile.threads = 65, throwsRangeError);
+      NativeFile.threads = 4;
+    });
+  });
 }

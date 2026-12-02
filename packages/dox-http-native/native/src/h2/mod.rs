@@ -33,7 +33,7 @@ use frame::{Error, Frame, Head};
 use hpack::{Decoded, Decoder, encode_field};
 use stream::{Recv, Stream, Streams};
 
-use crate::run::{FileSrc, MAX_HEADERS, escape_target, length_line, parse_len, write_head};
+use crate::run::{FileSrc, MAX_HEADERS, Took, escape_target, length_line, parse_len, write_head};
 use crate::{BODY_END, BODY_PART, FILE_FAILED, FILE_SENT, MAX_HEAD, REQ_HEAD};
 
 /// The client preface (RFC 9113 3.4).
@@ -1876,12 +1876,17 @@ impl H2 {
             return; // no frame after a GOAWAY with an error
         }
         let mut misses = 0;
-        while out.len() - wpos < HOLD && self.window > 0 && misses < self.turns.len() {
+        let hold = if crate::filepool::full() {
+            crate::filepool::SMALL
+        } else {
+            HOLD
+        };
+        while out.len() - wpos < hold && self.window > 0 && misses < self.turns.len() {
             let id = self.turns.pop_front().unwrap();
             let Some(s) = self.streams.get_mut(&id) else {
                 continue; // reset by the client
             };
-            let k = s
+            let mut k = s
                 .left()
                 // a big peer frame size must not break [HOLD]
                 .min(self.peer_frame.min(MAX_FRAME))
@@ -1893,8 +1898,7 @@ impl H2 {
                 misses += 1;
                 continue;
             }
-            misses = 0;
-            let end = s.done && k == s.left();
+            let mut end = s.done && k == s.left();
             // with trailers, their HEADERS ends the stream
             let flags = if end && s.trailers().is_empty() {
                 frame::END_STREAM
@@ -1902,25 +1906,45 @@ impl H2 {
                 0
             };
             let at = out.len();
+            let room = s.window.min(self.window).max(0) as usize;
             if let Some(f) = s.file() {
+                // the head is written again: fewer bytes may be in memory
                 frame::write_head(out, frame::DATA, flags, id, k);
                 let sid = f.sid;
-                let whole = f.read(out, k);
-                self.file_read += k as u64;
-                if !whole || f.left == 0 {
-                    // all read, or the file is shorter than it was
-                    s.rare.as_mut().unwrap().file = None;
-                    self.files_done
-                        .push((sid, if whole { FILE_SENT } else { FILE_FAILED }));
-                }
-                if !whole {
-                    // the body can not be whole: the client sees it cut
-                    out.truncate(at);
-                    self.reset(out, id, frame::INTERNAL_ERROR);
-                    continue;
+                match f.take(out, k, room) {
+                    Took::Wait => {
+                        out.truncate(at);
+                        self.turns.push_back(id);
+                        misses += 1;
+                        continue;
+                    }
+                    Took::Fail => {
+                        s.rare.as_mut().unwrap().file = None;
+                        self.files_done.push((sid, FILE_FAILED));
+                        // the body can not be whole: the client sees it cut
+                        out.truncate(at);
+                        self.reset(out, id, frame::INTERNAL_ERROR);
+                        continue;
+                    }
+                    Took::Some(n) => {
+                        misses = 0;
+                        if n < k {
+                            let mut head = Vec::with_capacity(9);
+                            frame::write_head(&mut head, frame::DATA, 0, id, n);
+                            out[at..at + 9].copy_from_slice(&head);
+                            end = false;
+                            k = n;
+                        }
+                        self.file_read += n as u64;
+                        if f.left == 0 {
+                            s.rare.as_mut().unwrap().file = None;
+                            self.files_done.push((sid, FILE_SENT));
+                        }
+                    }
                 }
             } else {
                 frame::write(out, frame::DATA, flags, id, &s.body[s.sent..s.sent + k]);
+                misses = 0;
                 s.sent += k;
                 self.unsent -= k;
             }
@@ -1959,10 +1983,28 @@ impl H2 {
     pub(crate) fn can_send(&self) -> bool {
         !self.dead
             && self.window > 0
+            && self.turns.iter().any(|id| {
+                self.streams
+                    .get(id)
+                    .is_some_and(|s| s.window > 0 && !s.reading())
+            })
+    }
+
+    /// The windows allow a frame, also when its bytes still come from disk.
+    fn open_window(&self) -> bool {
+        self.window > 0
             && self
                 .turns
                 .iter()
                 .any(|id| self.streams.get(id).is_some_and(|s| s.window > 0))
+    }
+
+    /// The file of the answer with Dart's stream id `sid`.
+    pub(crate) fn file_of(&mut self, sid: u64) -> Option<&mut FileSrc> {
+        self.streams
+            .values_mut()
+            .filter_map(|s| s.file())
+            .find(|f| f.sid == sid)
     }
 
     /// Answer body bytes held in the streams (not in the write buffer).
@@ -1975,7 +2017,7 @@ impl H2 {
     /// connection then needs a timer (`SEND_WAIT`): no write waits that
     /// could start one.
     pub(crate) fn blocked(&self) -> bool {
-        !self.dead && !self.turns.is_empty() && !self.can_send()
+        !self.dead && !self.turns.is_empty() && !self.open_window()
     }
 }
 

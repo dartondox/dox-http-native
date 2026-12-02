@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dox_http_native/src/bindings.dart';
+import 'package:dox_http_native/src/file.dart';
 import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/request.dart';
 import 'package:dox_http_native/src/response.dart';
@@ -902,10 +903,14 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     NativeResponse res,
     String path,
     int start,
-    int length,
-  ) {
+    int length, [
+    NativeFile? opened,
+  ]) {
     int id = _nextStreamId++;
-    if (_handle == 0) return res.streamEnded(0);
+    if (_handle == 0) {
+      opened?.close();
+      return res.streamEnded(0);
+    }
     streams[id] = res;
     _varyLine = false;
     _encodingLine = false;
@@ -913,21 +918,27 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         autoCompress &&
         length > 256 &&
         length < NativeResponse.streamAt &&
+        (opened == null ||
+            opened.loaded && start == 0 && length == opened.length) &&
         _gzip(req, res);
     int bits = zip ? 0x100 | (_compressLevel << 12) : 0;
+    if (opened != null) bits |= 0x400;
     int at = _startRecord(req.id, res.statusCode, 11 | bits);
     _closeLine = false;
     _headerLines(res);
     if (_closeLine) {
       _outData.setUint16(at + 10, 11 | bits | 0x200, Endian.little);
     }
-    List<int> name = utf8.encode(path);
+    List<int> name = opened != null ? Uint8List(8) : utf8.encode(path);
     Uint8List body = Uint8List(24 + name.length);
     ByteData.sublistView(body)
       ..setUint64(0, id, Endian.little)
       ..setUint64(8, start, Endian.little)
       ..setUint64(16, length, Endian.little);
     body.setRange(24, body.length, name);
+    if (opened != null) {
+      ByteData.sublistView(body).setInt64(24, opened.take(), Endian.little);
+    }
     _endRecord(at, body);
   }
 
