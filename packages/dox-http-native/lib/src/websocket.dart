@@ -137,7 +137,11 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
 
   final NativeHttpServer _server;
   final int _id;
-  final StreamController<dynamic> _messages = StreamController<dynamic>();
+  /// sync: the server gives the messages of a batch in one microtask,
+  /// see `NativeHttpServer._scheduleWsDelivery`
+  final StreamController<dynamic> _messages = StreamController<dynamic>(
+    sync: true,
+  );
   final Completer<void> _done = Completer<void>();
   int _state = WebSocket.open;
   int? _closeCode;
@@ -254,14 +258,20 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
     _server.sendWebSocket(_id, kind, 0, data);
   }
 
-  /// A record from Rust: 1 text, 2 binary, 3 closed (with [code]).
-  void receive(int kind, int code, Uint8List body) {
-    if (kind == 1) {
-      _messages.add(utf8.decode(body));
-    } else if (kind == 2) {
-      _messages.add(Uint8List.fromList(body));
-    } else {
-      closed(code, utf8.decode(body, allowMalformed: true));
+  /// A record from Rust (1 text, 2 binary, 3 closed with [code]) as the
+  /// event for [deliver]. Made in the batch: [body] is only valid there.
+  Object event(int kind, int code, Uint8List body) {
+    if (kind == 1) return utf8.decode(body);
+    if (kind == 2) return Uint8List.fromList(body);
+    return (code, utf8.decode(body, allowMalformed: true));
+  }
+
+  /// Gives an [event] to the listener now, or closes for a close event.
+  void deliver(Object event) {
+    if (event case (int code, String reason)) {
+      closed(code, reason);
+    } else if (_state != WebSocket.closed) {
+      _messages.add(event);
     }
   }
 

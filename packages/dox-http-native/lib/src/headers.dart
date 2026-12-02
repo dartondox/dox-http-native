@@ -239,16 +239,23 @@ class NativeHeaders implements HttpHeaders {
   static String _checkName(String name) {
     for (int i = 0; i < name.length; i++) {
       int c = name.codeUnitAt(i);
-      if (c <= 32 || c >= 127 || _separators.contains(c)) {
+      if (c <= 32 || c >= 127 || _isSeparator(c)) {
         throw FormatException('Invalid HTTP header field name', name, i);
       }
     }
     return name;
   }
 
-  static const Set<int> _separators = <int>{
-    34, 40, 41, 44, 47, 58, 59, 60, 61, 62, 63, 64, 91, 92, 93, 123, 125, //
-  };
+  /// `"(),/:;<=>?@[\]{}`. A switch, not a Set: this runs for each letter
+  /// of each header name that is set.
+  static bool _isSeparator(int c) {
+    switch (c) {
+      case 34 || 40 || 41 || 44 || 47 || 58 || 59 || 60 || 61 || 62 || 63:
+      case 64 || 91 || 92 || 93 || 123 || 125:
+        return true;
+    }
+    return false;
+  }
 
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {
