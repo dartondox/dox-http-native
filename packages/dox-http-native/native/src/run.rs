@@ -1412,6 +1412,22 @@ impl Conn {
         self.wbuf.len() - self.wpos
     }
 
+    /// The index of the slot of request `seq`, or None. The seqs of a
+    /// connection go up, but can have gaps: one counter serves all
+    /// connections, and each takes a run of them per turn. With no gap,
+    /// `seq - first` is the index (the usual case: one lookup, as before).
+    /// Else the slot is before it, found by a binary search.
+    fn slot(&self, seq: u32) -> Option<usize> {
+        let first = self.slots.front()?.seq;
+        let off = seq.wrapping_sub(first);
+        if self.slots.get(off as usize).is_some_and(|s| s.seq == seq) {
+            return Some(off as usize);
+        }
+        self.slots
+            .binary_search_by_key(&off, |s| s.seq.wrapping_sub(first))
+            .ok()
+    }
+
     /// TLS after the handshake, with no partial request: an end of the
     /// server gets `close_notify`, so the client sees a clean end.
     fn clean_tls_close(&self) -> bool {
@@ -3219,10 +3235,8 @@ impl Core {
             return;
         }
         let found = self.conns.get_mut(idx).and_then(|c| {
-            let first = c.slots.front()?.seq;
-            let i = seq.wrapping_sub(first) as usize;
-            let s = c.slots.get(i)?;
-            (s.seq == seq && !s.answered).then_some(i)
+            let i = c.slot(seq)?;
+            (!c.slots[i].answered).then_some(i)
         });
         let Some(i) = found else {
             // the client is gone (or a second answer)
@@ -3357,11 +3371,7 @@ impl Core {
         if let Some(h2) = &c.h2 {
             return h2.waits(seq);
         }
-        let Some(first) = c.slots.front().map(|s| s.seq) else {
-            return false;
-        };
-        let i = seq.wrapping_sub(first) as usize;
-        c.slots.get(i).is_some_and(|s| s.seq == seq && !s.answered)
+        c.slot(seq).is_some_and(|i| !c.slots[i].answered)
     }
 
     /// A file answer (kind 11): `body` is u64 stream id, u64 start, u64
@@ -3457,8 +3467,7 @@ impl Core {
             self.touch(idx);
             return;
         }
-        let first = c.slots.front().map_or(0, |s| s.seq);
-        let i = seq.wrapping_sub(first) as usize;
+        let i = c.slot(seq).expect("`waits` found it");
         if i >= PRELOADS {
             src.unload(); // as for HTTP/2 above
         }

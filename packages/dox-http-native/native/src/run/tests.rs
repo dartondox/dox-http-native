@@ -558,6 +558,55 @@ fn answers_go_in_order_and_inflight_is_limited() {
     assert_eq!(bodies, want);
 }
 
+/// One seq counter serves all connections, so the seqs of one connection
+/// have gaps when two connections take turns. Each answer must still find
+/// its own request: none is dropped, none goes to another request.
+#[test]
+fn answers_find_their_request_when_seqs_have_gaps() {
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut a = connect(port);
+    let mut b = connect(port);
+    accept(&mut core, &mut inb, 2);
+    let batch = |c: char, from: usize| -> String {
+        (from..from + 10)
+            .map(|i| format!("GET /{c}{i} HTTP/1.1\r\n\r\n"))
+            .collect()
+    };
+    // a, b, a, b: each run of a takes the next seqs after a run of b
+    let mut recs = Vec::new();
+    for round in 0..2 {
+        for (s, c) in [(&mut a, 'a'), (&mut b, 'b')] {
+            s.write_all(batch(c, round * 10).as_bytes()).unwrap();
+            recs.extend(collect(&mut core, &mut inb, 10));
+        }
+    }
+    assert_eq!(recs.len(), 40);
+    // answer in reverse order: each client gets its own 20, in order
+    let mut out = Vec::new();
+    for r in recs.iter().rev() {
+        ans(&mut out, r.id, 200, 0, b"", r.target.as_bytes());
+    }
+    core.run(&out, &mut inb, 0).unwrap();
+    for (s, c) in [(&mut a, 'a'), (&mut b, 'b')] {
+        let last = format!("/{c}19");
+        let (mut got, mut buf) = (Vec::new(), [0u8; 65536]);
+        while !String::from_utf8_lossy(&got).ends_with(&last) {
+            core.run(&[], &mut inb, 0).unwrap();
+            let k = s.read(&mut buf).expect("an answer was dropped");
+            got.extend_from_slice(&buf[..k]);
+        }
+        let text = String::from_utf8_lossy(&got);
+        let bodies: Vec<&str> = text
+            .split("\r\n\r\n")
+            .skip(1)
+            .map(|b| &b[..b.find("HTTP").unwrap_or(b.len())])
+            .collect();
+        let want: Vec<String> = (0..20).map(|i| format!("/{c}{i}")).collect();
+        assert_eq!(bodies, want, "connection {c}");
+    }
+}
+
 fn ws_client(port: u16, path: &str) -> WebSocket<StdStream> {
     let (ws, res) =
         tungstenite::client(format!("ws://127.0.0.1:{port}{path}"), connect(port)).unwrap();
