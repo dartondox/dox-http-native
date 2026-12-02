@@ -13,6 +13,10 @@ void main() {
   late NativeHttpServer server;
   List<WebSocket> accepted = <WebSocket>[];
 
+  /// what `/record` and `/stop` got: the messages, then `done <code>`
+  List<String> got = <String>[];
+  Completer<void> gotDone = Completer<void>();
+
   String url(String path) => 'ws://127.0.0.1:${server.port}$path';
 
   Future<void> handle(HttpRequest req) async {
@@ -35,6 +39,22 @@ void main() {
         for (int i = 0; i < 256; i++) {
           ws.add(Uint8List(64 * 1024));
         }
+      case '/record':
+      case '/stop':
+        WebSocket ws = await NativeWebSocket.upgrade(req);
+        accepted.add(ws);
+        bool stop = req.uri.path == '/stop';
+        ws.listen(
+          (dynamic message) {
+            got.add('$message');
+            // the server stops while more messages of the batch wait
+            if (stop && got.length == 1) server.close(force: true);
+          },
+          onDone: () {
+            got.add('done ${ws.closeCode}');
+            gotDone.complete();
+          },
+        );
       case '/later':
         // like a handler that asks a database before it answers
         WebSocket ws = await NativeWebSocket.upgrade(req);
@@ -56,6 +76,8 @@ void main() {
 
   setUp(() async {
     accepted.clear();
+    got = <String>[];
+    gotDone = Completer<void>();
     server = await NativeHttpServer.bind(0, address: '127.0.0.1');
     server.listen((HttpRequest req) {
       handle(req).catchError((Object _) {});
@@ -81,6 +103,59 @@ void main() {
     }
     expect(best, lessThan(40), reason: 'the best run took $best ms');
     await ws.close();
+  });
+
+  test('messages and a close in one write come in order', () async {
+    Socket raw = (await _RawWs.connect(server.port, '/record')).$1;
+    BytesBuilder all = BytesBuilder();
+    for (int i = 0; i < 20; i++) {
+      all.add(_RawWs.text('m$i'));
+    }
+    all.add(_RawWs.close(4001));
+    raw.add(all.takeBytes());
+    await gotDone.future.timeout(const Duration(seconds: 5));
+    expect(got, <String>[for (int i = 0; i < 20; i++) 'm$i', 'done 4001']);
+    raw.destroy();
+  });
+
+  test('a server that stops in a listener still gives the waiting '
+      'messages', () async {
+    Socket raw = (await _RawWs.connect(server.port, '/stop')).$1;
+    BytesBuilder all = BytesBuilder();
+    for (int i = 0; i < 5; i++) {
+      all.add(_RawWs.text('m$i'));
+    }
+    raw.add(all.takeBytes());
+    await gotDone.future.timeout(const Duration(seconds: 5));
+    // the frames that came in the same read as m0 all come (in order),
+    // then the close. Rust may read the rest later: then they are gone.
+    expect(got.first, 'm0');
+    expect(got.last, 'done ${WebSocketStatus.abnormalClosure}');
+    List<String> messages = got.sublist(0, got.length - 1);
+    expect(messages, <String>[for (int i = 0; i < messages.length; i++) 'm$i']);
+    raw.destroy();
+  });
+
+  test('a frame in two writes is echoed', () async {
+    (Socket, Stream<Uint8List>) ws = await _RawWs.connect(server.port, '/ws');
+    Socket raw = ws.$1;
+    Stream<Uint8List> rest = ws.$2;
+    StreamIterator<Uint8List> reads = StreamIterator<Uint8List>(rest);
+    Uint8List frame = _RawWs.text('hello');
+    // the first part is a short read for the server: the rest must still
+    // give a new read
+    raw.add(frame.sublist(0, 4));
+    await raw.flush();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    raw.add(frame.sublist(4));
+    BytesBuilder answer = BytesBuilder();
+    while (answer.length < 7) {
+      expect(await reads.moveNext().timeout(const Duration(seconds: 5)), true);
+      answer.add(reads.current);
+    }
+    // an unmasked text frame of 5 bytes
+    expect(answer.takeBytes(), <int>[0x81, 5, ...'hello'.codeUnits]);
+    raw.destroy();
   });
 
   test('echoes text and binary', () async {
@@ -221,4 +296,62 @@ void main() {
     expect(accepted.single.pingInterval, const Duration(milliseconds: 200));
     await ws.close();
   });
+}
+
+/// A WebSocket client on a raw socket, to send frames in exact writes.
+class _RawWs {
+  /// connects and does the upgrade. Gives the socket for the frames to
+  /// send, and the bytes that come after the 101 answer.
+  static Future<(Socket, Stream<Uint8List>)> connect(
+    int port,
+    String path,
+  ) async {
+    Socket raw = await Socket.connect('127.0.0.1', port);
+    raw.setOption(SocketOption.tcpNoDelay, true);
+    raw.write(
+      'GET $path HTTP/1.1\r\n'
+      'Host: 127.0.0.1:$port\r\n'
+      'Upgrade: websocket\r\n'
+      'Connection: Upgrade\r\n'
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+      'Sec-WebSocket-Version: 13\r\n\r\n',
+    );
+    StreamController<Uint8List> rest = StreamController<Uint8List>();
+    Completer<String> upgraded = Completer<String>();
+    List<int> head = <int>[];
+    raw.listen(
+      (Uint8List data) {
+        if (upgraded.isCompleted) return rest.add(data);
+        head.addAll(data);
+        String text = String.fromCharCodes(head);
+        int end = text.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded.complete(text.substring(0, end));
+        if (head.length > end + 4) {
+          rest.add(Uint8List.fromList(head.sublist(end + 4)));
+        }
+      },
+      onDone: rest.close,
+      onError: (Object _) {},
+    );
+    expect(await upgraded.future, startsWith('HTTP/1.1 101'));
+    return (raw, rest.stream);
+  }
+
+  /// a masked text frame (client frames must be masked)
+  static Uint8List text(String message) => _frame(0x81, message.codeUnits);
+
+  /// a masked close frame with [code]
+  static Uint8List close(int code) =>
+      _frame(0x88, <int>[code >> 8, code & 255]);
+
+  static Uint8List _frame(int first, List<int> payload) {
+    const List<int> mask = <int>[1, 2, 3, 4];
+    return Uint8List.fromList(<int>[
+      first,
+      0x80 | payload.length,
+      ...mask,
+      for (int i = 0; i < payload.length; i++) payload[i] ^ mask[i % 4],
+    ]);
+  }
 }

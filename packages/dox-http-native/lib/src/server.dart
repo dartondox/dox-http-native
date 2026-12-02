@@ -427,10 +427,12 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       _receive.close();
       // not awaited: with no listener the close future never completes
       unawaited(_requests.close());
-      // Rust is gone, so no close record comes any more
-      for (NativeWebSocket ws in List<NativeWebSocket>.of(sockets.values)) {
-        ws.closed(WebSocketStatus.abnormalClosure, '');
+      // Rust is gone, so no close record comes any more. After the
+      // messages that still wait, like a close record.
+      for (NativeWebSocket ws in sockets.values) {
+        _queueWs(ws, (WebSocketStatus.abnormalClosure, ''));
       }
+      _scheduleWsDelivery();
       // and no stream gets room to send any more
       for (NativeResponse res in List<NativeResponse>.of(streams.values)) {
         res.streamed(-1);
@@ -569,7 +571,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         if (kind != 0) {
           // a WebSocket message or close. The port field is the close code.
           if (kind != 3) wsBytes += body.length;
-          sockets[id]?.receive(kind, remotePort, body);
+          NativeWebSocket? ws = sockets[id];
+          if (ws != null) _queueWs(ws, ws.event(kind, remotePort, body));
           continue;
         }
         _open++;
@@ -616,8 +619,48 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         sendWebSocket(wsBytes, NativeWebSocket.kindAck, 0, const <int>[]);
       }
       _inBatch = false;
+      // before the pump, so the answers of the listeners join its write
+      _scheduleWsDelivery();
       // more requests may wait: always ask Rust again
       _schedulePump();
+    }
+  }
+
+  // WebSocket messages and closes of the batches, in order, for
+  // [_deliverWs]: the socket, then its event (see [NativeWebSocket.event])
+  final List<NativeWebSocket> _wsTo = <NativeWebSocket>[];
+  final List<Object> _wsEvents = <Object>[];
+  bool _wsDeliveryQueued = false;
+
+  void _queueWs(NativeWebSocket ws, Object event) {
+    _wsTo.add(ws);
+    _wsEvents.add(event);
+  }
+
+  /// A stream gives each event in its own microtask, and the pump would
+  /// run between them: each echo of 16 pipelined messages would get its
+  /// own socket write. So the messages of a batch go to the listeners in
+  /// one microtask, before the pump: their answers go out in one write.
+  /// The listeners still run after the batch, like with `dart:io`.
+  void _scheduleWsDelivery() {
+    if (_wsDeliveryQueued || _wsTo.isEmpty) return;
+    _wsDeliveryQueued = true;
+    scheduleMicrotask(_deliverWsCallback);
+  }
+
+  late final void Function() _deliverWsCallback = _deliverWs;
+
+  void _deliverWs() {
+    _wsDeliveryQueued = false;
+    try {
+      // new messages come with the next batch. A listener that closes the
+      // server adds closes here: the loop reads the length again.
+      for (int i = 0; i < _wsTo.length; i++) {
+        _wsTo[i].deliver(_wsEvents[i]);
+      }
+    } finally {
+      _wsTo.clear();
+      _wsEvents.clear();
     }
   }
 

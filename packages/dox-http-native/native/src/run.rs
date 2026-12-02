@@ -1242,6 +1242,10 @@ struct WsIo<'a> {
     out: &'a mut Vec<u8>,
     /// bytes it may still read in this turn
     left: usize,
+    /// the peer hung up: read on to the end
+    hup: bool,
+    /// a short read emptied the socket, see `read`
+    drained: bool,
 }
 
 impl Read for WsIo<'_> {
@@ -1251,12 +1255,22 @@ impl Read for WsIo<'_> {
             // socket again
             return Err(ErrorKind::WouldBlock.into());
         }
+        if self.drained {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let max = buf.len().min(self.left);
         let mut sock = self.sock;
         let k = match self.tls {
             None => sock.read(&mut buf[..max])?,
             Some(t) => tls::read(t, &mut sock, &mut buf[..max])?,
         };
+        // a short read: the socket is empty now. New bytes give a new edge,
+        // so no extra read that ends in WouldBlock (like `Conn::read`). Not
+        // on TLS: rustls may have read only a part of it. Not on Windows:
+        // mio there asks for new events only after a WouldBlock.
+        if k > 0 && k < max && !self.hup && self.tls.is_none() && !cfg!(windows) {
+            self.drained = true;
+        }
         self.left -= k;
         Ok(k)
     }
@@ -1441,7 +1455,13 @@ impl Conn {
                     // a short read: the socket is empty now. New bytes give
                     // a new edge, so no extra read that ends in WouldBlock.
                     // Not on TLS: rustls may have read only a part of it.
-                    if self.rlen < self.rbuf.len() && !self.hup && self.tls.is_none() {
+                    // Not on Windows: mio there asks for new events only
+                    // after a WouldBlock, so the socket would hang.
+                    if self.rlen < self.rbuf.len()
+                        && !self.hup
+                        && self.tls.is_none()
+                        && !cfg!(windows)
+                    {
                         return true;
                     }
                 }
@@ -2717,6 +2737,8 @@ impl Core {
                     tls: &mut *tls,
                     out: &mut *wbuf,
                     left: 0,
+                    hup: false,
+                    drained: false,
                 };
                 if let Message::Close(frame) = m {
                     let _ = ws.ctx.close(&mut io, frame);
@@ -2937,6 +2959,7 @@ impl Core {
             tls,
             wbuf,
             wpos,
+            hup,
             ..
         } = c;
         let ws = ws.as_mut().unwrap();
@@ -2948,6 +2971,8 @@ impl Core {
             tls,
             out: wbuf,
             left: WS_READ,
+            hup: *hup,
+            drained: false,
         };
         let mut again = false;
         let fail = loop {
@@ -3014,6 +3039,8 @@ impl Core {
                     tls: &mut c.tls,
                     out: &mut c.wbuf,
                     left: 0,
+                    hup: false,
+                    drained: false,
                 };
                 let _ = ws.ctx.close(&mut io, close_frame(code));
                 c.shut = true;

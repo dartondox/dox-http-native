@@ -1,3 +1,9 @@
+## Unreleased
+
+- Faster WebSocket messages that come together. Before, Dart gave each message of a batch to the listener in its own microtask, and the server wrote the answer of each message to the socket alone. Now the server gives all messages of a batch to the listeners in one microtask, after the batch. The answers then go out in one write. On a local test with 2 server cores (gcannon, 16 messages in flight on each of 4,096 connections), the echo goes from approximately 430,000 to 2,500,000 messages a second. The listeners still run after the batch, as with `dart:io`. The order of the messages and of the close does not change.
+- Faster: a WebSocket read that gets fewer bytes than it asked for does not read again. The socket is empty, and new bytes give a new event. This is the same rule as for HTTP. A plain WebSocket echo does approximately 3% more messages a second. TLS does not change.
+- Faster: the check of a header name uses a `switch`, not a `Set`. Each header that a response sets does this check.
+
 ## 3.2.8
 
 - New: `NativeResponse.addFile(path, start: 0, length: n)` sends a part of a file as the body. Rust opens and reads the file. No file byte goes through Dart. Nothing in this package uses it yet. `addStream`, `add`, `flush` and `autoCompress` do not change.
