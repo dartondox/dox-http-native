@@ -1,4 +1,4 @@
-## Unreleased
+## 3.2.8
 
 - New: `NativeResponse.addFile(path, start: 0, length: n)` sends a part of a file as the body. Rust opens and reads the file. No file byte goes through Dart. Nothing in this package uses it yet. `addStream`, `add`, `flush` and `autoCompress` do not change.
   - Rust reads one part of the file only when the connection can take it. On HTTP/1.1, a part of 64 kB goes into the write buffer only after the buffer is empty. On HTTP/2, a file stream reads one DATA frame when it has its turn and flow-control window, and when less than 64 kB waits to be written. Thus the file bytes in memory stay at approximately 80 kB for each connection, also with 32 file answers open on it. Before, with `addStream`, each streamed answer kept up to 1 MB in Rust.
