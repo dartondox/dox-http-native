@@ -319,6 +319,13 @@ impl FileSrc {
         })
     }
 
+    /// Frees the bytes that the open read: the answer reads them again
+    /// when it is its turn. Only before the first [take].
+    fn unload(&mut self) {
+        debug_assert_eq!(self.used, 0);
+        self.data = filepool::Held::default();
+    }
+
     /// Appends up to `k` bytes (at most `left`) to `out`. Never waits for
     /// the disk: what is not in memory is read by the pool, at most `room`.
     pub(crate) fn take(&mut self, out: &mut Vec<u8>, k: usize, room: usize) -> Took {
@@ -409,6 +416,10 @@ impl FileSrc {
         got == k
     }
 }
+
+/// Answers of one connection, in line, that keep the bytes that their open
+/// read (up to 64 KiB each). The ones after them read again at their turn.
+const PRELOADS: usize = 4;
 
 /// A file that Dart opened, see `dox_file_open`.
 pub(crate) struct Opened {
@@ -3355,6 +3366,12 @@ impl Core {
         }
         self.wpool.lend(&mut c.wbuf);
         if let Some(h2) = c.h2.as_mut() {
+            // only the first answers in line keep what the open read. Else
+            // a few connections that do not read hold [filepool::HELD_MAX]
+            // (250 streams x 64 KiB each), and all files read small.
+            if h2.waiting() >= PRELOADS {
+                src.unload();
+            }
             if !h2.file(seq, status, lines, src, date, &mut c.wbuf) {
                 self.msgs.push(sid, STREAM_GONE, 0, b"");
             }
@@ -3363,6 +3380,9 @@ impl Core {
         }
         let first = c.slots.front().map_or(0, |s| s.seq);
         let i = seq.wrapping_sub(first) as usize;
+        if i >= PRELOADS {
+            src.unload(); // as for HTTP/2 above
+        }
         // as for kind 0: the last answer of a closing connection says so
         let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
         let s = &mut c.slots[i];

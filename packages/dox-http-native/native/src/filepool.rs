@@ -15,7 +15,7 @@ use mio::Waker;
 /// Groups that can have all their threads at once.
 const GROUPS: usize = 4;
 /// File bytes in memory, for the whole process, up to which reads are big.
-const HELD_MAX: isize = 32 << 20;
+pub(crate) const HELD_MAX: isize = 32 << 20;
 /// A read above [HELD_MAX]. It never waits: clients that do not read could
 /// then stop the files of all others.
 pub(crate) const SMALL: usize = 4096;

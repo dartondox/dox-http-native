@@ -4151,3 +4151,20 @@ fn tls_turns_without_a_flight_do_not_count() {
         .count();
     assert_eq!(flights, HANDSHAKES_PER_CALL);
 }
+
+#[test]
+fn unloaded_open_reads_the_same_bytes() {
+    let data = test_file("preload.bin", 5000);
+    let path = file_dir().join("preload.bin");
+    let o = open_paths(path.to_str().unwrap().as_bytes(), true, false, 0).unwrap();
+    assert_eq!(o.data.v.len(), 5000, "the open read the small file");
+    let mut src = FileSrc::opened(*o, 0, 5000, 1);
+    src.unload();
+    assert!(src.data.v.is_empty());
+    let mut out = Vec::new();
+    while out.len() < 5000 {
+        let k = (5000 - out.len()).min(1024);
+        assert!(matches!(src.take(&mut out, k, k), Took::Some(_)));
+    }
+    assert!(out == data, "read again from the file");
+}

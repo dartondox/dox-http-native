@@ -1479,6 +1479,11 @@ impl H2 {
                 .is_some_and(|s| !s.answered)
     }
 
+    /// Answers that wait for their turn to send body bytes.
+    pub(crate) fn waiting(&self) -> usize {
+        self.turns.len()
+    }
+
     /// A file answer (kind 11) of request `seq`: HEADERS with the length of
     /// `src`, then DATA read from the file when the stream has its turn
     /// and the windows allow (see [send]). False when the stream is gone:
