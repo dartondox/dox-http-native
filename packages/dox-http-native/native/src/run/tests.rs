@@ -3139,13 +3139,19 @@ fn file_answers_http1() {
         assert_eq!(read_answer(&mut s, true).1, b"/plain");
         assert!(read_answer(&mut s, true).1 == small);
         assert!(read_answer(&mut s, true).1 == data[7..16]);
-        let sent = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.kind() == STREAM_GONE && r.code == FILE_SENT)
-            .count();
-        assert_eq!(sent, 6, "each file answer told Dart it is sent");
+        // the last "sent" can come just after the client has its bytes
+        let sent = || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.kind() == STREAM_GONE && r.code == FILE_SENT)
+                .count()
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while sent() < 6 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sent(), 6, "each file answer told Dart it is sent");
     }
 }
 

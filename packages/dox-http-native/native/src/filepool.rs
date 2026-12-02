@@ -28,6 +28,14 @@ pub(crate) fn set_threads(n: usize) {
 }
 
 static HELD: AtomicIsize = AtomicIsize::new(0);
+/// Live `mincore` mappings of the whole process. Each answer of a file on a
+/// file system with no `RWF_NOWAIT` keeps one, so many stalled answers could
+/// reach `vm.max_map_count` (65530) and make every later mmap fail (malloc,
+/// the Dart heap, thread stacks). Above this count, files go to the pool.
+#[cfg(target_os = "linux")]
+static MAPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+const MAPS_MAX: usize = 4096;
 
 /// Too many file bytes are in memory: read small.
 pub(crate) fn full() -> bool {
@@ -421,6 +429,7 @@ impl Drop for Now {
         if let Some((p, len, _)) = self.map {
             // SAFETY: our mapping, no one else has it
             unsafe { libc::munmap(p as *mut _, len) };
+            MAPS.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -486,6 +495,11 @@ impl Now {
         // SAFETY: a plain query
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
         if self.map.is_none() {
+            if MAPS.fetch_add(1, Ordering::Relaxed) >= MAPS_MAX {
+                MAPS.fetch_sub(1, Ordering::Relaxed);
+                self.mine = false; // the pool for this file
+                return 0;
+            }
             let from = at / page * page;
             let len = (at - from + left) as usize;
             // SAFETY: a new mapping that nothing reads or writes
@@ -500,6 +514,7 @@ impl Now {
                 )
             };
             if p == libc::MAP_FAILED {
+                MAPS.fetch_sub(1, Ordering::Relaxed);
                 self.mine = false; // the pool for this file
                 return 0;
             }
