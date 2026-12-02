@@ -450,14 +450,14 @@ fn open_one(path: &[u8], cached: bool) -> std::io::Result<(std::fs::File, std::f
         };
         if fd < 0 {
             let e = std::io::Error::last_os_error();
-            // EAGAIN: the disk is needed. The others: a kernel before 5.12
-            // or a seccomp filter. The pool finds out. All else (eg. not
-            // there, no permission) is the answer.
+            // These are the answer, also without the cache. All else (EAGAIN:
+            // the disk is needed, an old kernel, seccomp, a rare error): the
+            // pool finds out.
             return Err(match e.raw_os_error() {
-                Some(libc::EAGAIN | libc::EINVAL | libc::ENOSYS | libc::EPERM | libc::E2BIG) => {
-                    ErrorKind::WouldBlock.into()
-                }
-                _ => e,
+                Some(
+                    libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG | libc::EACCES | libc::ELOOP,
+                ) => e,
+                _ => ErrorKind::WouldBlock.into(),
             });
         }
         // SAFETY: a new fd that only we have
@@ -597,11 +597,8 @@ pub unsafe extern "C" fn dox_file_open(
             .wrapping_mul(0x100_0000_01b3)
             .wrapping_add(1);
     }
-    // no server ran `dox_init`: no answer can come to Dart, and no loop
-    // waits, so open here
-    let cached = crate::can_post();
-    match open_paths(paths, read, cached, group) {
-        Err(e) if cached && e.kind() == ErrorKind::WouldBlock => {
+    match open_paths(paths, read, true, group) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
             filepool::submit(filepool::Work::Open(filepool::Open {
                 paths: paths.to_vec(),
                 read,

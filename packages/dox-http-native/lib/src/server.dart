@@ -920,6 +920,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       if (ptr != 0) doxFileClose(Pointer<Void>.fromAddress(ptr));
       return res.streamEnded(0);
     }
+    // first: a throw below must not lose it
+    if (ptr != 0) _taken.add(ptr);
     streams[id] = res;
     _varyLine = false;
     _encodingLine = false;
@@ -951,7 +953,6 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     body.setRange(24, body.length, name);
     if (opened != null) {
       ByteData.sublistView(body).setInt64(24, ptr, Endian.little);
-      _taken.add(ptr);
     }
     _endRecord(at, body);
   }

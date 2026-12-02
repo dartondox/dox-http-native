@@ -50,6 +50,10 @@ final class NativeFile implements Finalizable {
   static final Map<int, (List<String>, Completer<NativeFile?>)> _open =
       <int, (List<String>, Completer<NativeFile?>)>{};
   static int _token = 0;
+
+  /// The pool answers through `Dart_PostCObject`: also before a server
+  /// is bound.
+  static final bool _ready = doxInit(NativeApi.initializeApiDLData) == 0;
   static final RawReceivePort _port = RawReceivePort(_answered, 'dox_file')
     ..keepIsolateAlive = false;
 
@@ -111,6 +115,7 @@ final class NativeFile implements Finalizable {
     String folder = '',
     NativeRequest? request,
   }) {
+    if (!_ready) throw StateError('dox_init failed');
     for (String path in paths) {
       if (path.contains('\x00')) return null;
     }

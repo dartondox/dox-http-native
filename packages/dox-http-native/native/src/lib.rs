@@ -227,11 +227,6 @@ static POST: OnceLock<PostFn> = OnceLock::new();
 
 /// Posts bytes to a Dart port. Dart copies them. False when the port is
 /// closed (the isolate is gone).
-/// An answer can go to Dart: a server ran `dox_init`.
-pub(crate) fn can_post() -> bool {
-    POST.get().is_some()
-}
-
 fn post(port: i64, data: &[u8]) -> bool {
     let Some(f) = POST.get() else { return false };
     let mut obj = DartCObject {
