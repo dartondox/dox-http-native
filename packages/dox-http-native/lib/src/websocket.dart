@@ -137,6 +137,7 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
 
   final NativeHttpServer _server;
   final int _id;
+
   /// sync: the server gives the messages of a batch in one microtask,
   /// see `NativeHttpServer._scheduleWsDelivery`
   final StreamController<dynamic> _messages = StreamController<dynamic>(
