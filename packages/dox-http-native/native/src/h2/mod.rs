@@ -1399,6 +1399,67 @@ impl H2 {
         self.settle(out);
     }
 
+    /// A streamed request (gRPC) `rec` whose whole body is the next frame
+    /// of `buf`: one DATA frame with END_STREAM, already read. The usual
+    /// unary call. Reads that frame as a normal body, so Dart gets the
+    /// request whole: no BODY_PART, no BODY_END and no acks. True when
+    /// `held` now has the body (and `rec` lost its streamed flag). False:
+    /// nothing was read, unless the frame failed the stream (`dropped`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn take_whole(
+        &mut self,
+        rec: &mut [u8],
+        buf: &[u8],
+        pos: &mut usize,
+        out: &mut Vec<u8>,
+        seq: &mut u32,
+        date: &[u8],
+        now: Instant,
+        dropped: &mut bool,
+    ) -> bool {
+        let flags = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+        if flags & FLAG_STREAMED == 0 {
+            return false;
+        }
+        let Some(h) = frame::read_head(&buf[*pos..]) else {
+            return false;
+        };
+        let rseq = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+        if h.kind != frame::DATA
+            || h.flags & frame::END_STREAM == 0
+            || h.len > MAX_FRAME
+            || buf.len() < *pos + frame::HEAD + h.len
+            || self.seqs.get(&rseq) != Some(&h.id)
+        {
+            return false;
+        }
+        let Some(r) = self.streams.get_mut(&h.id).and_then(|s| s.recv.as_mut()) else {
+            return false;
+        };
+        // no body limit for gRPC: a frame bigger than the limit streams.
+        // So does one that the cap of buffered bodies would refuse: a
+        // streamed body never counts against it.
+        let cap = self
+            .max_body
+            .max(self.max_multipart)
+            .saturating_mul(BODY_STREAMS_CAP);
+        if !r.streamed || r.taken > 0 || h.len > r.max || self.buffered + h.len > cap {
+            return false;
+        }
+        r.streamed = false;
+        rec[8..12].copy_from_slice(&(flags & !FLAG_STREAMED).to_le_bytes());
+        self.step(buf, pos, out, seq, date, now);
+        // the body ended: `data` put it in `held`, with no record (the
+        // record of a streamed request went out of `Recv` before)
+        if self.held.as_ref().is_some_and(|(r, _)| r.is_empty()) {
+            return true;
+        }
+        // the frame failed the stream: like a normal request, Dart never
+        // sees it
+        *dropped = true;
+        false
+    }
+
     /// Dart consumed `n` bytes of the streamed body of request `seq`
     /// (BODY_ACK): the client may send them again.
     pub(crate) fn ack(&mut self, seq: u32, n: u64, out: &mut Vec<u8>) {

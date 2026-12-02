@@ -34,13 +34,24 @@ class NativeResponse implements HttpResponse {
   /// none), but it is never compressed, also not with `autoCompress`.
   NativeHeaders get trailers => _trailers ??= NativeHeaders.empty();
 
-  /// the trailers to send: set, and HTTP/2
-  NativeHeaders? get _sendTrailers {
+  /// Header lines encoded once, sent after the [headers]. Set them before
+  /// the head goes out. A `content-type` in them replaces the one of
+  /// [headers]. See [HeaderLines].
+  HeaderLines? headerLines;
+
+  /// Trailer lines encoded once, sent after [trailers]. Like [trailers]:
+  /// HTTP/2 only, set them before [close].
+  HeaderLines? trailerLines;
+
+  /// true when trailers go out: some are set, and HTTP/2
+  bool get _hasTrailers {
+    if (_request.protocolVersion != '2.0') return false;
+    if (trailerLines != null) return true;
     NativeHeaders? trailers = _trailers;
-    if (trailers == null || _request.protocolVersion != '2.0') return null;
+    if (trailers == null) return false;
     bool any = false;
     trailers.forEachLine((String name, String value) => any = true);
-    return any ? trailers : null;
+    return any;
   }
 
   int _statusCode = HttpStatus.ok;
@@ -558,8 +569,8 @@ class NativeResponse implements HttpResponse {
       // tells no more sent bytes once the stream ended)
       _unsent = 0;
       _wake();
-      NativeHeaders? trailers = _sendTrailers;
-      if (stream == null && trailers != null) {
+      bool trailing = _hasTrailers;
+      if (stream == null && trailing) {
         // only the end of a streamed answer (kind 8) carries trailers: the
         // whole body goes as its first part
         List<int> body = takeBody();
@@ -582,7 +593,11 @@ class NativeResponse implements HttpResponse {
         addError(error);
         return;
       } else {
-        _request.server.endStream(stream, trailers: trailers);
+        _request.server.endStream(
+          stream,
+          trailers: trailing ? _trailers : null,
+          lines: trailing ? trailerLines : null,
+        );
       }
       _complete();
     }

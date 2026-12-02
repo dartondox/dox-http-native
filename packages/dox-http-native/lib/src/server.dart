@@ -763,7 +763,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     _outData = ByteData.sublistView(grown);
   }
 
+  /// true while [_line] drops the `content-type` line, see [_headerLines]
+  bool _skipType = false;
+
   void _line(String name, String value) {
+    if (_skipType && name == HttpHeaders.contentTypeHeader) return;
     if (name == HttpHeaders.contentLengthHeader ||
         name == HttpHeaders.transferEncodingHeader ||
         name == HttpHeaders.dateHeader) {
@@ -804,6 +808,27 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       _defaultVersion = h.version;
     }
     return _defaultLines;
+  }
+
+  Uint8List _untypedLines = Uint8List(0);
+  int _untypedVersion = -1;
+
+  /// the default header lines with no content type
+  Uint8List _untyped() {
+    NativeHeaders h = defaultResponseHeaders;
+    if (h.version != _untypedVersion) {
+      BytesBuilder sb = BytesBuilder();
+      h.forEachLine((String name, String value) {
+        if (name == HttpHeaders.contentTypeHeader ||
+            name == HttpHeaders.dateHeader) {
+          return;
+        }
+        sb.add('$name: $value\r\n'.codeUnits);
+      });
+      _untypedLines = sb.takeBytes();
+      _untypedVersion = h.version;
+    }
+    return _untypedLines;
   }
 
   ContentType? _typedFor;
@@ -865,15 +890,31 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
 
   void _headerLines(NativeResponse res) {
     NativeHeaders headers = res.headers;
-    ContentType? type = headers.sharedType;
-    Uint8List? lines = headers.isShared
-        ? _defaults()
-        : (type == null ? null : _typed(type));
-    if (lines != null) {
-      _raw(lines);
+    HeaderLines? extra = res.headerLines;
+    if (extra != null && extra.hasContentType) {
+      // the content type of the lines replaces the one of the headers
+      if (headers.isShared || headers.sharedType != null) {
+        _raw(_untyped());
+      } else {
+        _skipType = true;
+        try {
+          headers.forEachLine(_line);
+        } finally {
+          _skipType = false;
+        }
+      }
     } else {
-      headers.forEachLine(_line);
+      ContentType? type = headers.sharedType;
+      Uint8List? lines = headers.isShared
+          ? _defaults()
+          : (type == null ? null : _typed(type));
+      if (lines != null) {
+        _raw(lines);
+      } else {
+        headers.forEachLine(_line);
+      }
     }
+    if (extra != null) _raw(extra.bytes);
     if (_varyLine) _raw(_varyBytes);
     if (_encodingLine) _raw(_encodingBytes);
     _varyLine = false;
@@ -1031,11 +1072,17 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// Ends the streamed body [id]. When not [ok], Rust cuts the connection
   /// (HTTP/2: the stream), so the client sees the body is not whole.
   /// [trailers] go out after the body (HTTP/2 only).
-  void endStream(int id, {bool ok = true, NativeHeaders? trailers}) {
+  void endStream(
+    int id, {
+    bool ok = true,
+    NativeHeaders? trailers,
+    HeaderLines? lines,
+  }) {
     streams.remove(id);
     if (_handle == 0) return;
     int start = _startRecord(id, ok ? 0 : 1, 8);
     if (ok && trailers != null) trailers.forEachLine(_line);
+    if (ok && lines != null) _raw(lines.bytes);
     _endRecord(start, const <int>[]);
   }
 
@@ -1100,6 +1147,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   bool _gzip(NativeRequest req, NativeResponse res, [bool encode = true]) {
     // a part of a body (206): `content-range` counts the plain bytes
     if (res.statusCode == HttpStatus.partialContent) return false;
+    // a content type of the header lines replaces the one of the headers
+    String? linesType = res.headerLines?.contentType;
+    if (linesType != null && _compressed(linesType)) return false;
     NativeHeaders headers = res.headers;
     if (headers.isShared || headers.sharedType != null) {
       return _gzipShared(req, headers, encode);
