@@ -449,7 +449,16 @@ fn open_one(path: &[u8], cached: bool) -> std::io::Result<(std::fs::File, std::f
             )
         };
         if fd < 0 {
-            return Err(ErrorKind::WouldBlock.into()); // the pool finds out
+            let e = std::io::Error::last_os_error();
+            // EAGAIN: the disk is needed. The others: a kernel before 5.12
+            // or a seccomp filter. The pool finds out. All else (eg. not
+            // there, no permission) is the answer.
+            return Err(match e.raw_os_error() {
+                Some(libc::EAGAIN | libc::EINVAL | libc::ENOSYS | libc::EPERM | libc::E2BIG) => {
+                    ErrorKind::WouldBlock.into()
+                }
+                _ => e,
+            });
         }
         // SAFETY: a new fd that only we have
         Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
@@ -534,7 +543,16 @@ fn open_answer(r: std::io::Result<Box<Opened>>) -> [i64; 5] {
             let loaded = i64::from(size > 0 && o.data.v.len() as i64 == size);
             [Box::into_raw(o) as i64, size, changed, which, loaded]
         }
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => [0; 5],
+        // a name that can not be a file (too long, bad on Windows) is not
+        // there either
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+            ) =>
+        {
+            [0; 5]
+        }
         Err(_) => [-1, 0, 0, 0, 0],
     }
 }
@@ -579,8 +597,11 @@ pub unsafe extern "C" fn dox_file_open(
             .wrapping_mul(0x100_0000_01b3)
             .wrapping_add(1);
     }
-    match open_paths(paths, read, true, group) {
-        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+    // no server ran `dox_init`: no answer can come to Dart, and no loop
+    // waits, so open here
+    let cached = crate::can_post();
+    match open_paths(paths, read, cached, group) {
+        Err(e) if cached && e.kind() == ErrorKind::WouldBlock => {
             filepool::submit(filepool::Work::Open(filepool::Open {
                 paths: paths.to_vec(),
                 read,

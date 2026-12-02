@@ -586,7 +586,23 @@ void main() {
         gzip: true,
       );
       expect(head.toLowerCase(), isNot(contains('content-encoding')));
+      // the same `vary` as the answers with gzip
+      expect(head.toLowerCase(), contains('vary: accept-encoding'));
       expect(body, data);
+    });
+
+    test('a closed or sent file throws, and the answer still works', () async {
+      File f = File('${dir.path}/again.txt')..writeAsStringSync('again');
+      var (String head, List<int> body) = await send((
+        NativeResponse res,
+      ) async {
+        NativeFile file = (await NativeFile.open(<String>[f.path]))!;
+        file.close();
+        expect(() => res.addOpened(file), throwsStateError);
+        await res.addOpened((await NativeFile.open(<String>[f.path]))!);
+      });
+      expect(head, startsWith('HTTP/1.1 200'));
+      expect(utf8.decode(body), 'again');
     });
 
     test('many opens at once', () async {

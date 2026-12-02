@@ -417,6 +417,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (_handle != 0) {
       doxUnbind(_handle);
       _handle = 0;
+      // files of answers that Rust did not get
+      for (int ptr in _taken) {
+        doxFileClose(Pointer<Void>.fromAddress(ptr));
+      }
+      _taken.clear();
       _outMem.free();
       _inMem.free();
       _receive.close();
@@ -653,6 +658,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   late Uint8List _out = _outMem.list;
   late ByteData _outData = ByteData.sublistView(_out);
   int _len = 0;
+
+  /// Files in records of [_out] that Rust did not get yet.
+  final List<int> _taken = <int>[];
 
   /// The batch of requests from Rust. 128 kB, not more: each batch is
   /// copied into a Dart list, and a copy that is too big for the young
@@ -905,10 +913,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     int start,
     int length, [
     NativeFile? opened,
+    int ptr = 0,
   ]) {
     int id = _nextStreamId++;
     if (_handle == 0) {
-      opened?.close();
+      if (ptr != 0) doxFileClose(Pointer<Void>.fromAddress(ptr));
       return res.streamEnded(0);
     }
     streams[id] = res;
@@ -918,9 +927,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         autoCompress &&
         length > 256 &&
         length < NativeResponse.streamAt &&
-        (opened == null ||
-            opened.loaded && start == 0 && length == opened.length) &&
-        _gzip(req, res);
+        // a file that is not read whole still gets its `vary` line
+        _gzip(
+          req,
+          res,
+          opened == null ||
+              opened.loaded && start == 0 && length == opened.length,
+        );
     int bits = zip ? 0x100 | (_compressLevel << 12) : 0;
     if (opened != null) bits |= 0x400;
     int at = _startRecord(req.id, res.statusCode, 11 | bits);
@@ -937,7 +950,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       ..setUint64(16, length, Endian.little);
     body.setRange(24, body.length, name);
     if (opened != null) {
-      ByteData.sublistView(body).setInt64(24, opened.take(), Endian.little);
+      ByteData.sublistView(body).setInt64(24, ptr, Endian.little);
+      _taken.add(ptr);
     }
     _endRecord(at, body);
   }
@@ -1038,12 +1052,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// Then it sets `content-encoding` and Rust gzips the body. When the
   /// body could be gzipped, it also adds `Vary: Accept-Encoding`, so a
   /// shared cache does not give gzip to a client that can not read it.
-  bool _gzip(NativeRequest req, NativeResponse res) {
+  /// Without [encode], only the `vary` line.
+  bool _gzip(NativeRequest req, NativeResponse res, [bool encode = true]) {
     // a part of a body (206): `content-range` counts the plain bytes
     if (res.statusCode == HttpStatus.partialContent) return false;
     NativeHeaders headers = res.headers;
     if (headers.isShared || headers.sharedType != null) {
-      return _gzipShared(req, headers);
+      return _gzipShared(req, headers, encode);
     }
     if (headers.value(HttpHeaders.contentRangeHeader) != null) return false;
     if (headers.value(HttpHeaders.contentEncodingHeader) != null) {
@@ -1055,7 +1070,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (!_varies(headers[HttpHeaders.varyHeader])) {
       headers.add(HttpHeaders.varyHeader, 'Accept-Encoding');
     }
-    if (!_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
+    if (!encode ||
+        !_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
       return false;
     }
     headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
@@ -1067,7 +1083,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// lines of [_headerLines] would not be used. So nothing is changed:
   /// [_headerLines] writes the `vary` and `content-encoding` lines after
   /// the cached lines.
-  bool _gzipShared(NativeRequest req, NativeHeaders headers) {
+  bool _gzipShared(NativeRequest req, NativeHeaders headers, bool encode) {
     NativeHeaders defaults = defaultResponseHeaders;
     if (defaults.version != _zipVersion) {
       _zipVersion = defaults.version;
@@ -1090,7 +1106,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     }
     if (compressed) return false;
     _varyLine = !_defaultsVary;
-    if (!_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
+    if (!encode ||
+        !_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
       return false;
     }
     _encodingLine = true;
@@ -1190,6 +1207,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (budget > 0) _waitedUs += _clock.elapsedMicroseconds - start;
     int used = _len;
     _len = 0;
+    if (_taken.isNotEmpty) _taken.clear();
     // A busy batch (thousands of JSON answers) can need many MB. The
     // buffer is kept while batches use it, else each batch grows it again
     // from 64 kB (a new buffer and a copy for each doubling). It is made

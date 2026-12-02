@@ -471,6 +471,10 @@ class NativeResponse implements HttpResponse {
   /// body is buffered and gzipped, a bigger one is streamed as is). So
   /// replacing `addStream(file.openRead(...))` with this keeps the bytes
   /// on the wire.
+  ///
+  /// The server thread opens [path] itself, and waits when the disk is
+  /// slow. For a file that can be on a slow disk, open it with
+  /// [NativeFile.open] and send it with [addOpened]: the file pool opens it.
   Future<void> addFile(String path, {int start = 0, required int length}) =>
       _addFile(path, start, length);
 
@@ -491,6 +495,8 @@ class NativeResponse implements HttpResponse {
     RangeError.checkNotNegative(start, 'start');
     RangeError.checkNotNegative(length, 'length');
     _checkCookies();
+    // first: a file that is sent or closed throws before any record
+    int ptr = opened?.take() ?? 0;
     _closed = true;
     NativeHttpServer server = _request.server;
     if (server.goneIds.isNotEmpty) server.goneIds.remove(_request.id);
@@ -500,7 +506,7 @@ class NativeResponse implements HttpResponse {
     _filePath = path;
     // also when the client is gone: each answer goes to Rust (it frees an
     // HTTP/2 stream slot), and Rust says it is gone (STREAM_GONE 0)
-    server.sendFile(_request, this, path, start, length, opened);
+    server.sendFile(_request, this, path, start, length, opened, ptr);
     headers.sent = true;
     return file.future;
   }
