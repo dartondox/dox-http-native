@@ -110,6 +110,12 @@ const WS_HOLD: usize = 64 * 1024;
 /// waits for the next turn, so a client that sends many small frames (eg.
 /// pings) can not hold the isolate.
 const WS_READ: usize = 256 * 1024;
+/// The read buffer of one WebSocket (tungstenite `read_buffer_size`): its
+/// most bytes per read. Small on purpose: tungstenite fills the free part
+/// with zeros before each read, and each open socket keeps it. With 16 KiB
+/// that was 6% of the CPU of a small echo and 64 MiB for 4096 sockets. A
+/// big message only needs more reads; it still comes whole.
+const WS_READ_BUF: usize = 4 * 1024;
 /// Over this many bytes not written yet (eg. pongs to a client that does
 /// not read), Rust stops reading the frames of that WebSocket. It reads on
 /// once less than [WS_HOLD] waits.
@@ -1122,6 +1128,37 @@ fn external(data: Vec<u8>) -> [u8; 24] {
     out
 }
 
+/// Hash of the ids that Dart picks (stream and WebSocket ids): they count
+/// up, and no client chooses them, so no SipHash (HashDoS) is needed. A
+/// lookup runs for each WebSocket message. The multiply spreads the counter
+/// over the high bits, which the table uses.
+#[derive(Default, Clone, Copy)]
+struct IdHash;
+
+impl std::hash::BuildHasher for IdHash {
+    type Hasher = IdHasher;
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher(0)
+    }
+}
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 /// The size of a record whose body was read apart from its head (see
 /// [put_body]).
 fn body_size(rec: usize, body: usize) -> usize {
@@ -1762,7 +1799,22 @@ impl Conn {
         }
         if let Some(h2) = self.h2.as_mut() {
             loop {
-                if let Some((rec, body)) = h2.held.take() {
+                if let Some((mut rec, mut body)) = h2.held.take() {
+                    let mut dropped = false;
+                    if h2.take_whole(
+                        &mut rec,
+                        &self.rbuf[..self.rlen],
+                        &mut self.rpos,
+                        &mut self.wbuf,
+                        seq,
+                        date,
+                        now,
+                        &mut dropped,
+                    ) {
+                        body = h2.held.take().unwrap().1;
+                    } else if dropped {
+                        continue;
+                    }
                     let size = body_size(rec.len(), body.len());
                     if inb.len() - *n < size {
                         h2.held = Some((rec, body));
@@ -2269,9 +2321,9 @@ struct Core {
     timers: BinaryHeap<Reverse<(Instant, usize)>>,
     msgs: Msgs,
     /// open streamed bodies: stream id to (connection, request seq)
-    streams: HashMap<u64, (usize, u32)>,
+    streams: HashMap<u64, (usize, u32), IdHash>,
     /// WebSockets: ws id to connection
-    wss: HashMap<u64, usize>,
+    wss: HashMap<u64, usize, IdHash>,
     /// WebSockets that stopped reading until Dart acknowledges
     ws_paused: Vec<usize>,
     /// a graceful shutdown runs
@@ -2340,8 +2392,8 @@ impl Core {
             now: Instant::now(),
             timers: BinaryHeap::new(),
             msgs: Msgs::default(),
-            streams: HashMap::new(),
-            wss: HashMap::new(),
+            streams: HashMap::default(),
+            wss: HashMap::default(),
             ws_paused: Vec::new(),
             draining: false,
             done_sent: false,
@@ -2700,7 +2752,7 @@ impl Core {
             let config = WebSocketConfig::default()
                 .max_message_size(Some(ws.max))
                 .max_frame_size(Some(ws.max))
-                .read_buffer_size(READ_ROOM)
+                .read_buffer_size(WS_READ_BUF)
                 .write_buffer_size(0);
             ws.ctx = WebSocketContext::from_partially_read(part, Role::Server, Some(config));
             ws.live = true;

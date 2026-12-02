@@ -186,6 +186,24 @@ void handle(HttpRequest req) async {
     case '/trailers-204':
       res.statusCode = HttpStatus.noContent;
       res.trailers.set('grpc-status', '0');
+    case '/lines-default':
+      // untouched default headers
+      res.headerLines = lines;
+      res.trailerLines = trailerLines;
+      res.write('x');
+    case '/lines-type':
+      // only the content type set
+      res.headerLines = lines;
+      res.trailerLines = trailerLines;
+      res.headers.contentType = ContentType.json;
+      res.write('x');
+    case '/lines-set':
+      // headers changed with set, and trailers of both kinds
+      res.headerLines = lines;
+      res.trailerLines = trailerLines;
+      res.headers.set('x-own', 'a');
+      res.trailers.set('grpc-message', 'm');
+      res.write('x');
     case '/trailers-plain':
       res.write('hello');
       res.trailers.set('grpc-status', '0');
@@ -213,6 +231,14 @@ void handle(HttpRequest req) async {
   }
   await res.close();
 }
+
+final HeaderLines lines = HeaderLines(<String, String>{
+  'Content-Type': 'application/grpc',
+  'X-Line': 'one',
+});
+final HeaderLines trailerLines = HeaderLines(<String, String>{
+  'grpc-status': '0',
+});
 
 class Answer {
   Answer(this.headers, this.body, [this.trailers = const <String, String>{}]);
@@ -628,6 +654,52 @@ void main() {
     expect(a.status, 204);
     expect(a.body, isEmpty);
     expect(a.headers.containsKey('content-length'), isFalse);
+  });
+
+  test('header lines and trailer lines reach the client', () async {
+    for (String path in <String>[
+      '/lines-default',
+      '/lines-type',
+      '/lines-set',
+    ]) {
+      ClientTransportStream s = c.makeRequest(<Header>[
+        Header.ascii(':method', 'GET'),
+        Header.ascii(':scheme', 'http'),
+        Header.ascii(':path', path),
+      ], endStream: true);
+      // one content-type line: the map of answerOf keeps the last one, so
+      // count them in the raw headers
+      int types = 0;
+      Map<String, String> headers = <String, String>{};
+      Map<String, String> trailers = <String, String>{};
+      List<int> body = <int>[];
+      bool first = true;
+      await for (StreamMessage m in s.incomingMessages) {
+        if (m is HeadersStreamMessage) {
+          Map<String, String> into = first ? headers : trailers;
+          for (Header h in m.headers) {
+            String name = ascii.decode(h.name);
+            if (first && name == 'content-type') types++;
+            into[name] = ascii.decode(h.value);
+          }
+          first = false;
+        } else if (m is DataStreamMessage) {
+          body.addAll(m.bytes);
+        }
+      }
+      expect(types, 1, reason: path);
+      expect(headers['content-type'], 'application/grpc', reason: path);
+      expect(headers['x-line'], 'one', reason: path);
+      expect(utf8.decode(body), 'x', reason: path);
+      expect(
+        trailers,
+        path == '/lines-set'
+            ? <String, String>{'grpc-message': 'm', 'grpc-status': '0'}
+            : <String, String>{'grpc-status': '0'},
+        reason: path,
+      );
+      if (path == '/lines-set') expect(headers['x-own'], 'a');
+    }
   });
 
   test('trailers come after the body', () async {

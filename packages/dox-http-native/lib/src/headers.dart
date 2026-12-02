@@ -26,6 +26,48 @@ void checkBytes(List<int> data) {
   }
 }
 
+/// Header lines that are checked and encoded once, then sent with many
+/// responses ([NativeResponse.addLines], [NativeResponse.trailerLines]).
+///
+/// A response that sets the same headers each time (eg. each gRPC call)
+/// then copies no header map and encodes no line. Names are made lower
+/// case. A `content-type` in the lines replaces the content type of the
+/// response headers.
+final class HeaderLines {
+  /// Throws a [FormatException] for a bad name or value, and an
+  /// [ArgumentError] for a name that Rust sets itself (`content-length`,
+  /// `transfer-encoding`, `date`, `connection`).
+  factory HeaderLines(Map<String, String> lines) {
+    BytesBuilder out = BytesBuilder(copy: false);
+    bool type = false;
+    lines.forEach((String name, String value) {
+      name = NativeHeaders._checkName(name.toLowerCase());
+      if (_rustOwned.contains(name)) {
+        throw ArgumentError.value(name, 'lines', 'is set by the server');
+      }
+      checkHeaderValue(value);
+      if (name == HttpHeaders.contentTypeHeader) type = true;
+      out.add(<int>[...name.codeUnits, 58, 32, ...value.codeUnits, 13, 10]);
+    });
+    return HeaderLines._(out.takeBytes(), type);
+  }
+
+  HeaderLines._(this.bytes, this.hasContentType);
+
+  static const Set<String> _rustOwned = <String>{
+    HttpHeaders.contentLengthHeader,
+    HttpHeaders.transferEncodingHeader,
+    HttpHeaders.dateHeader,
+    HttpHeaders.connectionHeader,
+  };
+
+  /// the lines as they go to Rust: `name: value\r\n` each
+  final Uint8List bytes;
+
+  /// true when the lines set `content-type`
+  final bool hasContentType;
+}
+
 /// [HttpHeaders] for the native server.
 ///
 /// Request headers are read from the raw bytes from Rust, one name at a
@@ -237,6 +279,9 @@ class NativeHeaders implements HttpHeaders {
 
   /// a name must be a token, like dart:io. Rust reads the record up to `:`.
   static String _checkName(String name) {
+    if (name.isEmpty) {
+      throw FormatException('Invalid HTTP header field name', name, 0);
+    }
     for (int i = 0; i < name.length; i++) {
       int c = name.codeUnitAt(i);
       if (c <= 32 || c >= 127 || _isSeparator(c)) {

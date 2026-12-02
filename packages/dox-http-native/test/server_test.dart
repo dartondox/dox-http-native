@@ -33,6 +33,24 @@ void handle(HttpRequest req) async {
       res.write('{"a":1}');
     case '/long':
       res.write('a' * 1000);
+    case '/lines-default':
+      // untouched default headers
+      (res as NativeResponse).headerLines = lines;
+      res.write('x');
+    case '/lines-type':
+      // only the content type set
+      (res as NativeResponse).headerLines = lines;
+      res.headers.contentType = ContentType.json;
+      res.write('x');
+    case '/lines-set':
+      // headers changed with set
+      (res as NativeResponse).headerLines = lines;
+      res.headers.set('x-own', 'a');
+      res.write('x');
+    case '/lines-trailers':
+      // trailer lines are HTTP/2 only
+      (res as NativeResponse).trailerLines = trailerLines;
+      res.write('x');
     case '/json-long':
       // only the content type changes: the headers stay the defaults
       res.headers.contentType = ContentType.json;
@@ -322,6 +340,13 @@ Completer<int> foreverDone = Completer<int>();
 Completer<void> hang = Completer<void>();
 Completer<void> quietCancelled = Completer<void>();
 Completer<void> sseStopped = Completer<void>();
+final HeaderLines lines = HeaderLines(<String, String>{
+  'Content-Type': 'application/grpc',
+  'X-Line': 'one',
+});
+final HeaderLines trailerLines = HeaderLines(<String, String>{
+  'grpc-status': '0',
+});
 Completer<Object> cancelError = Completer<Object>();
 Completer<void> raceDone = Completer<void>();
 List<String> flushChecks = <String>[];
@@ -512,6 +537,42 @@ void main() {
       );
       expect(r, contains('"method":"$m"'));
     }
+  });
+
+  test('header lines: one content-type line, the one of the lines', () async {
+    for (String path in <String>[
+      '/lines-default',
+      '/lines-type',
+      '/lines-set',
+    ]) {
+      String r = await raw(
+        port,
+        'GET $path HTTP/1.1\r\nConnection: close\r\n\r\n',
+      );
+      List<String> types = RegExp(
+        r'^content-type: .*$',
+        multiLine: true,
+        caseSensitive: false,
+      ).allMatches(r).map((Match m) => m[0]!.trim()).toList();
+      expect(types, <String>['content-type: application/grpc'], reason: path);
+      expect(r, contains('x-line: one\r\n'), reason: path);
+      expect(r, endsWith('\r\n\r\nx'), reason: path);
+    }
+    String r = await raw(
+      port,
+      'GET /lines-set HTTP/1.1\r\nConnection: close\r\n\r\n',
+    );
+    expect(r, contains('x-own: a\r\n'));
+  });
+
+  test('trailer lines are dropped on HTTP/1.1', () async {
+    String r = await raw(
+      port,
+      'GET /lines-trailers HTTP/1.1\r\nConnection: close\r\n\r\n',
+    );
+    expect(r, startsWith('HTTP/1.1 200'));
+    expect(r, isNot(contains('grpc-status')));
+    expect(r, endsWith('\r\n\r\nx'));
   });
 
   test('end() sends the answer, close() after it still completes', () async {

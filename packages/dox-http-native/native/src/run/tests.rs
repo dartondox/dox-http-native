@@ -2040,6 +2040,164 @@ fn http2_streamed_body_acks_and_connection_death() {
     assert_eq!((last.kind(), last.code), (BODY_END, 1));
 }
 
+/// The preface, SETTINGS and the HEADERS of a gRPC request on `stream`
+/// (no END_STREAM).
+fn grpc_head(first: bool, stream: u32, path: &str) -> Vec<u8> {
+    use crate::h2::frame;
+    use crate::h2::hpack::encode_field;
+    let mut req = Vec::new();
+    if first {
+        req.extend_from_slice(PREFACE);
+        frame::write(&mut req, frame::SETTINGS, 0, 0, b"");
+    }
+    let mut block = Vec::new();
+    for (n, v) in [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", path),
+        ("content-type", "application/grpc"),
+    ] {
+        encode_field(n.as_bytes(), v.as_bytes(), &mut block);
+    }
+    frame::write_headers(&mut req, stream, &block, false, 16 * 1024);
+    req
+}
+
+/// Runs the loop for `ms` milliseconds and returns all records.
+fn run_for(core: &mut Core, inb: &mut [u8], ms: u64) -> Vec<Rec> {
+    let mut got = Vec::new();
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        let n = core.run(&[], inb, 20).unwrap();
+        got.extend(records(&inb[..n]));
+    }
+    got
+}
+
+/// One gRPC request with HEADERS and DATA in one read: whole when the
+/// DATA is one frame with END_STREAM that fits the body limit (10 bytes
+/// here), streamed in all other cases.
+#[test]
+fn http2_grpc_whole_request_in_one_read() {
+    use crate::h2::frame;
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let cases: [(&str, &[u8], u8, bool); 4] = [
+        ("whole", b"hello", frame::END_STREAM, true),
+        ("empty body", b"", frame::END_STREAM, true),
+        ("no END_STREAM", b"hello", 0, false),
+        ("over the body limit", &[7u8; 11], frame::END_STREAM, false),
+    ];
+    for (name, data, flags, whole) in cases {
+        let mut s = connect(port);
+        let mut req = grpc_head(true, 1, "/a.B/C");
+        frame::write(&mut req, frame::DATA, flags, 1, data);
+        s.write_all(&req).unwrap();
+        let mut recs = collect(&mut core, &mut inb, 1);
+        recs.extend(run_for(&mut core, &mut inb, 100));
+        // records of the connection of the case before may come first
+        let r = recs.iter().find(|x| x.target == "/a.B/C").unwrap();
+        assert_eq!(r.target, "/a.B/C", "{name}");
+        assert_eq!(r.flags & 16 == 0, whole, "{name}: flags {}", r.flags);
+        if whole {
+            assert!(
+                recs.iter()
+                    .all(|x| x.id != r.id || x.kind() != crate::BODY_PART && x.kind() != BODY_END),
+                "{name}: no BODY_PART or BODY_END"
+            );
+            assert_eq!(r.body, data, "{name}");
+            // an answer to it works
+            let mut out = Vec::new();
+            ans(&mut out, r.id, 200, 0, b"", b"ok");
+            core.run(&out, &mut inb, 0).unwrap();
+            let mut got = Vec::new();
+            s.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            while let Ok(k @ 1..) = s.read(&mut buf) {
+                got.extend_from_slice(&buf[..k]);
+            }
+            let mut p = 0;
+            let mut answered = false;
+            while let Some(h) = frame::read_head(&got[p..]) {
+                if h.kind == frame::DATA && h.id == 1 {
+                    answered = true;
+                }
+                p += frame::HEAD + h.len;
+            }
+            assert!(answered, "{name}: no answer DATA");
+        } else {
+            assert!(r.body.is_empty(), "{name}");
+            let parts: Vec<&Rec> = recs
+                .iter()
+                .filter(|x| x.id == r.id && x.kind() == crate::BODY_PART)
+                .collect();
+            let sum: usize = parts.iter().map(|x| x.body.len()).sum();
+            assert_eq!(sum, data.len(), "{name}: BODY_PART bytes");
+            let ends = recs
+                .iter()
+                .filter(|x| x.id == r.id && x.kind() == BODY_END)
+                .count();
+            assert_eq!(ends, usize::from(flags != 0), "{name}: BODY_END");
+        }
+        drop(s);
+    }
+}
+
+/// HEADERS in one read and the DATA in a later one: still streamed.
+#[test]
+fn http2_grpc_data_in_a_later_read_is_streamed() {
+    use crate::h2::frame;
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    s.write_all(&grpc_head(true, 1, "/a.B/C")).unwrap();
+    let mut recs = collect(&mut core, &mut inb, 1);
+    recs.extend(run_for(&mut core, &mut inb, 100));
+    assert_eq!(recs.len(), 1);
+    assert_ne!(recs[0].flags & 16, 0, "streamed");
+    let mut req = Vec::new();
+    frame::write(&mut req, frame::DATA, frame::END_STREAM, 1, b"hello");
+    s.write_all(&req).unwrap();
+    let mut more = Vec::new();
+    let end = Instant::now() + Duration::from_secs(2);
+    while !more.iter().any(|r: &Rec| r.kind() == BODY_END) && Instant::now() < end {
+        let n = core.run(&[], &mut inb, 100).unwrap();
+        more.extend(records(&inb[..n]));
+    }
+    let body: Vec<u8> = more
+        .iter()
+        .filter(|r| r.kind() == crate::BODY_PART)
+        .flat_map(|r| r.body.clone())
+        .collect();
+    assert_eq!(body, b"hello");
+    assert_eq!(more.last().unwrap().kind(), BODY_END);
+}
+
+/// The DATA frame of another stream does not change the held request.
+#[test]
+fn http2_grpc_data_of_another_stream_is_not_taken() {
+    use crate::h2::frame;
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    let mut req = grpc_head(true, 1, "/a.B/One");
+    req.extend(grpc_head(false, 3, "/a.B/Two"));
+    frame::write(&mut req, frame::DATA, frame::END_STREAM, 3, b"two");
+    s.write_all(&req).unwrap();
+    let mut recs = collect(&mut core, &mut inb, 1);
+    recs.extend(run_for(&mut core, &mut inb, 100));
+    let one = recs.iter().find(|r| r.target == "/a.B/One").unwrap();
+    assert_ne!(one.flags & 16, 0, "stream 1 stays streamed");
+    assert!(one.body.is_empty());
+    assert!(
+        !recs
+            .iter()
+            .any(|r| r.id == one.id && r.kind() == crate::BODY_PART),
+        "no body for stream 1"
+    );
+}
+
 /// The `streams` entry of a started HTTP/2 answer: it stays after the
 /// client resets (Dart's end part still has to free the slot), goes when
 /// the zombie runs out of time, and goes when the connection closes.
