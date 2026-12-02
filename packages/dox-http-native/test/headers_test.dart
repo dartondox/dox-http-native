@@ -160,6 +160,8 @@ void main() {
       'Transfer-Encoding',
       'DATE',
       'connection',
+      'Content-Encoding',
+      'content-range',
     ]) {
       expect(
         () => HeaderLines(<String, String>{name: 'v'}),

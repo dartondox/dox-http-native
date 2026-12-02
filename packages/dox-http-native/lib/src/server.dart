@@ -1147,6 +1147,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   bool _gzip(NativeRequest req, NativeResponse res, [bool encode = true]) {
     // a part of a body (206): `content-range` counts the plain bytes
     if (res.statusCode == HttpStatus.partialContent) return false;
+    // a content type of the header lines replaces the one of the headers
+    String? linesType = res.headerLines?.contentType;
+    if (linesType != null && _compressed(linesType)) return false;
     NativeHeaders headers = res.headers;
     if (headers.isShared || headers.sharedType != null) {
       return _gzipShared(req, headers, encode);

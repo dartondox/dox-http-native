@@ -5295,6 +5295,19 @@ pub mod fuzz {
         }
     }
 
+    /// a gRPC request (its content type)
+    fn is_grpc(rec: &Rec) -> bool {
+        // the rule of `Req::field`: `application/grpc`, then the end, `+`
+        // or `;`
+        let g = b"application/grpc";
+        rec.headers.iter().any(|(n, v)| {
+            n == b"content-type"
+                && v.len() >= g.len()
+                && v[..g.len()].eq_ignore_ascii_case(g)
+                && matches!(v.get(g.len()), None | Some(b'+' | b';'))
+        })
+    }
+
     /// What one HTTP/2 connection gave Dart and the client.
     #[derive(Debug, PartialEq)]
     struct H2Seen {
@@ -5395,7 +5408,21 @@ pub mod fuzz {
                         assert!(!value.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n'));
                     }
                     let seq = u64::from_le_bytes(inb[p..p + 8].try_into().unwrap()) as u32;
-                    if rec.flags & 16 != 0 {
+                    let mut rec = rec;
+                    if rec.flags & 16 == 0 && is_grpc(&rec) {
+                        // a gRPC body that came whole (`take_whole`), or
+                        // none: as Dart would see it streamed, so the
+                        // reads do not change the result
+                        rec.flags |= 16;
+                        let body = std::mem::take(&mut rec.body);
+                        if !body.is_empty() {
+                            seen.body.push((seq, crate::BODY_PART, 0, body));
+                        }
+                        seen.body.push((seq, BODY_END, 0, Vec::new()));
+                        open.insert(seq);
+                        ended.insert(seq);
+                    }
+                    if rec.flags & 16 != 0 && !ended.contains(&seq) {
                         open.insert(seq);
                     } else if let (Some(_), Some(h2)) = (answer, c.h2.as_mut()) {
                         answer_one(h2, seq, &mut c.wbuf);

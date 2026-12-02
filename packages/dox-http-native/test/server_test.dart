@@ -33,6 +33,12 @@ void handle(HttpRequest req) async {
       res.write('{"a":1}');
     case '/long':
       res.write('a' * 1000);
+    case '/lines-png':
+      // the content type of the lines is compressed: no gzip
+      (res as NativeResponse).headerLines = HeaderLines(const <String, String>{
+        'content-type': 'image/png',
+      });
+      res.write('a' * 1000);
     case '/lines-default':
       // untouched default headers
       (res as NativeResponse).headerLines = lines;
@@ -1189,6 +1195,19 @@ void main() {
     );
     expect(plain.toLowerCase(), contains('vary: accept-encoding'));
     expect(plain, endsWith('a' * 1000));
+    await zip.close();
+  });
+
+  test('compress: the content type of header lines counts', () async {
+    NativeHttpServer zip = await start(0)
+      ..autoCompress = true;
+    String r = await raw(
+      zip.port,
+      'GET /lines-png HTTP/1.1\r\nAccept-Encoding: gzip\r\n'
+      'Connection: close\r\n\r\n',
+    );
+    expect(r.toLowerCase(), isNot(contains('content-encoding')));
+    expect(r, endsWith('a' * 1000));
     await zip.close();
   });
 

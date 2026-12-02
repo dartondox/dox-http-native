@@ -36,23 +36,34 @@ void checkBytes(List<int> data) {
 final class HeaderLines {
   /// Throws a [FormatException] for a bad name or value, and an
   /// [ArgumentError] for a name that Rust sets itself (`content-length`,
-  /// `transfer-encoding`, `date`, `connection`).
+  /// `transfer-encoding`, `date`, `connection`), and for
+  /// `content-encoding` and `content-range` (set them on the headers: the
+  /// gzip check reads them there).
   factory HeaderLines(Map<String, String> lines) {
     BytesBuilder out = BytesBuilder(copy: false);
-    bool type = false;
+    String? type;
     lines.forEach((String name, String value) {
       name = NativeHeaders._checkName(name.toLowerCase());
       if (_rustOwned.contains(name)) {
         throw ArgumentError.value(name, 'lines', 'is set by the server');
       }
+      if (_bodyOwned.contains(name)) {
+        // the gzip check of the server reads these from the headers
+        throw ArgumentError.value(name, 'lines', 'must be set on headers');
+      }
       checkHeaderValue(value);
-      if (name == HttpHeaders.contentTypeHeader) type = true;
+      if (name == HttpHeaders.contentTypeHeader) type = value;
       out.add(<int>[...name.codeUnits, 58, 32, ...value.codeUnits, 13, 10]);
     });
     return HeaderLines._(out.takeBytes(), type);
   }
 
-  HeaderLines._(this.bytes, this.hasContentType);
+  HeaderLines._(this.bytes, this.contentType);
+
+  static const Set<String> _bodyOwned = <String>{
+    HttpHeaders.contentEncodingHeader,
+    HttpHeaders.contentRangeHeader,
+  };
 
   static const Set<String> _rustOwned = <String>{
     HttpHeaders.contentLengthHeader,
@@ -64,8 +75,11 @@ final class HeaderLines {
   /// the lines as they go to Rust: `name: value\r\n` each
   final Uint8List bytes;
 
+  /// the `content-type` of the lines, or null
+  final String? contentType;
+
   /// true when the lines set `content-type`
-  final bool hasContentType;
+  bool get hasContentType => contentType != null;
 }
 
 /// [HttpHeaders] for the native server.
