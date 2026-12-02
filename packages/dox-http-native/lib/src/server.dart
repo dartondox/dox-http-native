@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dox_http_native/src/bindings.dart';
+import 'package:dox_http_native/src/file.dart';
 import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/request.dart';
 import 'package:dox_http_native/src/response.dart';
@@ -415,6 +417,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (_handle != 0) {
       doxUnbind(_handle);
       _handle = 0;
+      // files of answers that Rust did not get
+      for (int ptr in _taken) {
+        doxFileClose(Pointer<Void>.fromAddress(ptr));
+      }
+      _taken.clear();
       _outMem.free();
       _inMem.free();
       _receive.close();
@@ -531,11 +538,15 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
             : Uint8List.sublistView(b, q, q + blen);
         p = q + blen;
         int kind = (flags >> 8) & 0xff;
-        if (kind == 4 || kind == 5) {
-          // a streamed body: bytes sent to the client, or the client left
-          NativeResponse? res = streams[id];
-          if (kind == 5) streams.remove(id);
-          res?.streamed(kind == 4 ? d.getUint64(q, Endian.little) : -1);
+        if (kind == 4) {
+          // a streamed body: bytes sent to the client
+          streams[id]?.streamed(d.getUint64(q, Endian.little));
+          continue;
+        }
+        if (kind == 5) {
+          // a streamed body: the client left. A file answer: its end, the
+          // port field is the code (0: the client left)
+          streams.remove(id)?.streamEnded(remotePort);
           continue;
         }
         if (kind == 6) {
@@ -647,6 +658,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   late Uint8List _out = _outMem.list;
   late ByteData _outData = ByteData.sublistView(_out);
   int _len = 0;
+
+  /// Files in records of [_out] that Rust did not get yet.
+  final List<int> _taken = <int>[];
 
   /// The batch of requests from Rust. 128 kB, not more: each batch is
   /// copied into a Dart list, and a copy that is too big for the young
@@ -779,7 +793,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   int _startRecord(int id, int status, int kind) {
     // an answer to a request (whole, WebSocket accept or streamed)
     int k = kind & 0xff;
-    if (k == 0 || k == 1 || k == 6) _open--;
+    if (k == 0 || k == 1 || k == 6 || k == 11) _open--;
     if (k == 0) _answered = true;
     _ensure(20);
     int start = _len;
@@ -883,6 +897,66 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     return id;
   }
 
+  /// Queues the file answer of [req] (kind 11): Rust reads [length] bytes
+  /// of the file at [path] from [start] and sends them. [res] hears the end
+  /// by its stream id (see `NativeResponse.fileEnded`).
+  ///
+  /// With [autoCompress], a file that a buffered body would gzip (more
+  /// than 256 bytes and less than [NativeResponse.streamAt], see [send])
+  /// gets gzip too, with the same lines: Rust reads it whole and gzips it
+  /// as a buffered body. So its bytes are the same as when the app adds
+  /// the file with `addStream`.
+  void sendFile(
+    NativeRequest req,
+    NativeResponse res,
+    String path,
+    int start,
+    int length, [
+    NativeFile? opened,
+    int ptr = 0,
+  ]) {
+    int id = _nextStreamId++;
+    if (_handle == 0) {
+      if (ptr != 0) doxFileClose(Pointer<Void>.fromAddress(ptr));
+      return res.streamEnded(0);
+    }
+    // first: a throw below must not lose it
+    if (ptr != 0) _taken.add(ptr);
+    streams[id] = res;
+    _varyLine = false;
+    _encodingLine = false;
+    bool zip =
+        autoCompress &&
+        length > 256 &&
+        length < NativeResponse.streamAt &&
+        // a file that is not read whole still gets its `vary` line
+        _gzip(
+          req,
+          res,
+          opened == null ||
+              opened.loaded && start == 0 && length == opened.length,
+        );
+    int bits = zip ? 0x100 | (_compressLevel << 12) : 0;
+    if (opened != null) bits |= 0x400;
+    int at = _startRecord(req.id, res.statusCode, 11 | bits);
+    _closeLine = false;
+    _headerLines(res);
+    if (_closeLine) {
+      _outData.setUint16(at + 10, 11 | bits | 0x200, Endian.little);
+    }
+    List<int> name = opened != null ? Uint8List(8) : utf8.encode(path);
+    Uint8List body = Uint8List(24 + name.length);
+    ByteData.sublistView(body)
+      ..setUint64(0, id, Endian.little)
+      ..setUint64(8, start, Endian.little)
+      ..setUint64(16, length, Endian.little);
+    body.setRange(24, body.length, name);
+    if (opened != null) {
+      ByteData.sublistView(body).setInt64(24, ptr, Endian.little);
+    }
+    _endRecord(at, body);
+  }
+
   void _lengthLine(int length) {
     List<int> line =
         '${HttpHeaders.contentLengthHeader}: $length\r\n'.codeUnits;
@@ -974,15 +1048,20 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// [_pump] as one closure: a tear-off makes a new one on each use
   late final void Function() _pumpCallback = _pump;
 
-  /// true when the client takes gzip and the body is not encoded yet.
+  /// true when the client takes gzip and the body is not encoded yet, and
+  /// it is not a part of a body (206, or a `content-range` header).
   /// Then it sets `content-encoding` and Rust gzips the body. When the
   /// body could be gzipped, it also adds `Vary: Accept-Encoding`, so a
   /// shared cache does not give gzip to a client that can not read it.
-  bool _gzip(NativeRequest req, NativeResponse res) {
+  /// Without [encode], only the `vary` line.
+  bool _gzip(NativeRequest req, NativeResponse res, [bool encode = true]) {
+    // a part of a body (206): `content-range` counts the plain bytes
+    if (res.statusCode == HttpStatus.partialContent) return false;
     NativeHeaders headers = res.headers;
     if (headers.isShared || headers.sharedType != null) {
-      return _gzipShared(req, headers);
+      return _gzipShared(req, headers, encode);
     }
+    if (headers.value(HttpHeaders.contentRangeHeader) != null) return false;
     if (headers.value(HttpHeaders.contentEncodingHeader) != null) {
       return false;
     }
@@ -992,7 +1071,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (!_varies(headers[HttpHeaders.varyHeader])) {
       headers.add(HttpHeaders.varyHeader, 'Accept-Encoding');
     }
-    if (!_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
+    if (!encode ||
+        !_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
       return false;
     }
     headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
@@ -1004,7 +1084,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// lines of [_headerLines] would not be used. So nothing is changed:
   /// [_headerLines] writes the `vary` and `content-encoding` lines after
   /// the cached lines.
-  bool _gzipShared(NativeRequest req, NativeHeaders headers) {
+  bool _gzipShared(NativeRequest req, NativeHeaders headers, bool encode) {
     NativeHeaders defaults = defaultResponseHeaders;
     if (defaults.version != _zipVersion) {
       _zipVersion = defaults.version;
@@ -1027,7 +1107,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     }
     if (compressed) return false;
     _varyLine = !_defaultsVary;
-    if (!_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
+    if (!encode ||
+        !_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {
       return false;
     }
     _encodingLine = true;
@@ -1127,6 +1208,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (budget > 0) _waitedUs += _clock.elapsedMicroseconds - start;
     int used = _len;
     _len = 0;
+    if (_taken.isNotEmpty) _taken.clear();
     // A busy batch (thousands of JSON answers) can need many MB. The
     // buffer is kept while batches use it, else each batch grows it again
     // from 64 kB (a new buffer and a copy for each doubling). It is made

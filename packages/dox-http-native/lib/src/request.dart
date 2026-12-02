@@ -184,8 +184,14 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   @override
   NativeResponse get response => _response ??= NativeResponse(this);
 
-  /// true when the response is sent (or upgraded to a WebSocket)
-  bool get isAnswered => _response?.isClosed ?? false;
+  /// true when the response is sent (or upgraded to a WebSocket). A file
+  /// that Rust still sends ([NativeResponse.addFile]) is not: the request
+  /// lives until the file is out, so it must not keep the bytes of its
+  /// batch (see [detach]).
+  bool get isAnswered {
+    NativeResponse? res = _response;
+    return res != null && res.isClosed && !res.sendsFile;
+  }
 
   /// For the server. The request still runs after its batch: copy the
   /// bytes it holds from [batch], so it does not keep the whole batch

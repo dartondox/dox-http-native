@@ -20,7 +20,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{InconsistentKeys, ServerConfig, ServerConnection};
+use rustls::{HandshakeKind, InconsistentKeys, ServerConfig, ServerConnection};
 
 /// Errors of [load], as the FFI returns them.
 pub(crate) const CERT_READ: i64 = -1;
@@ -50,6 +50,8 @@ pub(crate) struct Tls {
     /// [read] stopped at `left`: bytes may wait, queue the connection
     /// again (mio gives no new event for them)
     pub(crate) more: bool,
+    /// handshake flights the server wrote so far (see [Tls::may_sign])
+    pub(crate) flights: u8,
 }
 
 impl Tls {
@@ -61,7 +63,17 @@ impl Tls {
             sent: 0,
             left: usize::MAX,
             more: false,
+            flights: 0,
         })
+    }
+
+    /// True while the next handshake step may sign with the private key
+    /// (the costly one, see `HANDSHAKES_PER_CALL` in run.rs): the server
+    /// has not written its certificate flight yet. That is its first
+    /// flight, or its second after a HelloRetryRequest.
+    pub(crate) fn may_sign(&self) -> bool {
+        let hrr = self.conn.handshake_kind() == Some(HandshakeKind::FullWithHelloRetryRequest);
+        self.conn.is_handshaking() && self.flights < 1 + u8::from(hrr)
     }
 
     /// Once, after the handshake: true when ALPN picked `h2`.

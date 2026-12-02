@@ -4,7 +4,7 @@ import 'dart:ffi';
 /// the library as the code asset of this file.
 
 /// The ABI version the Dart side expects. Must match `ABI_VERSION` in Rust.
-const int abiVersion = 11;
+const int abiVersion = 12;
 
 @Native<Int32 Function()>(symbol: 'dox_version', isLeaf: true)
 external int doxVersion();
@@ -172,3 +172,34 @@ external int doxAesGcmOpen(
   int dataLen,
   Pointer<Uint8> out,
 );
+
+/// Opens a file, see `NativeFile.open`. True: the answer is in [out].
+@Native<
+  Bool Function(
+    Pointer<Uint8>,
+    Int64,
+    Bool,
+    Int64,
+    Int64,
+    Int64,
+    Int64,
+    Pointer<Int64>,
+  )
+>(symbol: 'dox_file_open', isLeaf: true)
+external bool doxFileOpen(
+  Pointer<Uint8> paths,
+  int length,
+  bool read,
+  int port,
+  int token,
+  int root,
+  int conn,
+  Pointer<Int64> out,
+);
+
+@Native<Void Function(Pointer<Void>)>(symbol: 'dox_file_close', isLeaf: true)
+external void doxFileClose(Pointer<Void> file);
+
+/// Most file pool threads of one folder, 1 to 64.
+@Native<Void Function(Int64)>(symbol: 'dox_file_threads', isLeaf: true)
+external void doxFileThreads(int n);
