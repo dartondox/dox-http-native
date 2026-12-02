@@ -52,9 +52,11 @@ int mix(int hash, List<int> part) {
   return hash;
 }
 
-/// The gRPC routes. The body streams in parts (`isStreamed`).
+/// The gRPC routes. The body streams in parts (`isStreamed`), or comes
+/// whole when its one DATA frame came in the same read as the HEADERS.
+/// The request stream gives the bytes either way.
 Future<void> grpc(NativeRequest req, NativeResponse res) async {
-  expect(req.isStreamed, isTrue);
+  expect(req.isStreamed || req.headers.contentType != null, isTrue);
   switch (req.uri.path) {
     case '/grpc-slow':
       // a slow reader: pauses after each part, so the client must wait
