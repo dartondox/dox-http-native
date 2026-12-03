@@ -2,9 +2,10 @@ name: CI
 
 # Every push to main and every pull request: format and analyze of all
 # packages, then the Rust checks and the Dart tests of each package.
-# Every pull request also builds the 5 native targets of both libraries.
-# Thus a change that does not build on one target (eg. a dependency with
-# C code) fails before a release, not at the tag.
+# A pull request builds only the Linux x64 library (in test-native). Every
+# push to main (a merged pull request) builds the 5 native targets of both
+# libraries. Thus a change that does not build on one target (eg. a
+# dependency with C code) fails before a release, not at the tag.
 #
 # The Release workflow (release.yaml) runs this workflow first on a tag.
 # With `package` set it also builds the 5 targets of that package for the
@@ -61,9 +62,17 @@ jobs:
             (cd "$p" && dart pub publish --dry-run)
           done
 
-  # also on a release tag: a red test stops the build, the release and the publish
-  test-native:
+  # also on a release tag: a red test stops the build, the release and the publish.
+  # 3 parallel parts: the Rust checks, and the Dart tests in 2 shards.
+  test-native-part:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [rust, dart-0, dart-1]
+    name: test-native (${{ matrix.part }})
     runs-on: ubuntu-latest
+    env:
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,40 +84,92 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: packages/dox-http-native/native
+          # the 2 Dart shards build the same library: one cache
+          key: ${{ matrix.part == 'rust' && 'rust' || 'dart' }}
+      - name: Rust checks
+        if: matrix.part == 'rust'
+        working-directory: packages/dox-http-native/native
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
       - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        if: matrix.part != 'rust'
         with:
           sdk: stable
       # zig is the linker of the Linux libraries: it links the unwinder into
       # the library, so the library does not need libgcc_s, and it sets the
       # glibc floor
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        if: matrix.part != 'rust'
         with:
           version: 0.16.0
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        if: matrix.part != 'rust'
         with:
           tool: cargo-zigbuild@0.24.1
-      # the build is kept: the Dart build hook uses native/target/release.
-      # It is built as a release builds it, so the Dart tests use the same
-      # type of library that a release ships.
-      - name: Rust checks
+      # the Dart build hook uses native/target/release. It is built as a
+      # release builds it, so the Dart tests use the same type of library
+      # that a release ships. This is also the Linux build check of a PR.
+      - name: Build
+        if: matrix.part != 'rust'
         working-directory: packages/dox-http-native/native
         run: |
-          cargo fmt --check
-          cargo clippy --release --all-targets -- -D warnings
-          cargo test --release
           cargo zigbuild --release --target "x86_64-unknown-linux-gnu.$GLIBC"
+          mkdir -p target/release
           cp target/x86_64-unknown-linux-gnu/release/libdox_http_native.so target/release/
           ../tool/check_linux_lib.sh target/release/libdox_http_native.so "$GLIBC"
       - name: Resolve the workspace
+        if: matrix.part != 'rust'
         run: dart pub get
       - name: Dart tests
+        if: matrix.part != 'rust'
         working-directory: packages/dox-http-native
         run: |
-          dart test --concurrency=1
+          dart test --concurrency=1 --total-shards=2 --shard-index="${PART#dart-}"
           # the HTTP/1.1 tests again, with HTTP/2 on: nothing may change
-          DOX_TEST_HTTP2=1 dart test --concurrency=1 test/server_test.dart
+          if [ "$PART" = dart-1 ]; then
+            DOX_TEST_HTTP2=1 dart test --concurrency=1 test/server_test.dart
+          fi
+
+  # the required check of main: green only when all 3 parts are green.
+  # always(): a skipped required check counts as a pass.
+  test-native:
+    needs: test-native-part
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      RESULT: ${{ needs.test-native-part.result }}
+    steps:
+      - run: test "$RESULT" = success
+
+  # a pull request tests the client only when it changes client files (or
+  # the workspace or CI files). Main and a release always test it.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      client: ${{ steps.files.outputs.client }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" != pull_request ] ||
+            gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename' |
+              grep -qE '^(packages/dox-http-client/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yaml$)'; then
+            echo client=true >> "$GITHUB_OUTPUT"
+          else
+            echo client=false >> "$GITHUB_OUTPUT"
+          fi
 
   test-client:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -253,10 +314,11 @@ jobs:
             wstest -m fuzzingclient -s /ab/fuzzingclient.json
           python3 tool/autobahn/check.py "$RUNNER_TEMP/ab/reports/index.json"
 
-  # every PR builds the 5 targets of both libraries, so a Windows break
-  # shows before a release. A release builds only its own package.
+  # every push to main builds the 5 targets of both libraries, so a
+  # Windows break shows before a release. A release builds only its own
+  # package.
   build:
-    if: github.event_name == 'pull_request' || inputs.package
+    if: github.event_name == 'push' || inputs.package
     needs: [lint, test-native, test-client, h2spec, autobahn]
     strategy:
       fail-fast: false
