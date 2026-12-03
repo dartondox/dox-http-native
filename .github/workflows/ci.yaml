@@ -143,7 +143,33 @@ jobs:
     steps:
       - run: test "$RESULT" = success
 
+  # a pull request tests the client only when it changes client files (or
+  # the workspace or CI files). Main and a release always test it.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      client: ${{ steps.files.outputs.client }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" != pull_request ] ||
+            gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename' |
+              grep -qE '^(packages/dox-http-client/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yaml$)'; then
+            echo client=true >> "$GITHUB_OUTPUT"
+          else
+            echo client=false >> "$GITHUB_OUTPUT"
+          fi
+
   test-client:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
