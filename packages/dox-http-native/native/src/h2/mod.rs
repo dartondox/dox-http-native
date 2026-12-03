@@ -8,9 +8,11 @@
 //! they come, in any order. Streams with body bytes take turns, one DATA
 //! frame each.
 //!
-//! A request body is read whole before Dart gets the request (buffered,
-//! like HTTP/1.1). A gRPC request (`content-type: application/grpc*`)
-//! streams its body to Dart instead: BODY_PART records, and the client gets
+//! A small request body is read whole before Dart gets the request
+//! (buffered, like HTTP/1.1). A big one (a `content-length` over
+//! STREAM_MIN, or no length and more than STREAM_MIN bytes) and a gRPC
+//! request (`content-type: application/grpc*`) stream their body to Dart
+//! instead: BODY_PART records, and the client gets
 //! its stream window back only when Dart acks the bytes (BODY_ACK). The
 //! connection window comes back at once, so unread bodies never stall the
 //! other streams of the connection. Streamed
@@ -34,7 +36,7 @@ use hpack::{Decoded, Decoder, encode_field};
 use stream::{Recv, Stream, Streams};
 
 use crate::run::{FileSrc, MAX_HEADERS, Took, escape_target, length_line, parse_len, write_head};
-use crate::{BODY_END, BODY_PART, FILE_FAILED, FILE_SENT, MAX_HEAD, REQ_HEAD};
+use crate::{BODY_END, BODY_PART, FILE_FAILED, FILE_SENT, MAX_HEAD, REQ_HEAD, STREAM_MIN};
 
 /// The client preface (RFC 9113 3.4).
 pub(crate) const PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -298,6 +300,9 @@ pub(crate) struct H2 {
     client_resets_set: HashSet<u32>,
     /// request body bytes buffered in all streams (see `data`)
     buffered: usize,
+    /// a big body (not gRPC) streams to Dart (see STREAM_MIN). Off: it is
+    /// buffered whole, as before
+    pub(crate) stream_big: bool,
     /// we sent GOAWAY NO_ERROR: no new streams
     away: bool,
     /// the client sent GOAWAY
@@ -434,6 +439,7 @@ impl H2 {
             client_resets: VecDeque::new(),
             client_resets_set: HashSet::new(),
             buffered: 0,
+            stream_big: false,
             away: false,
             peer_away: false,
             dead: false,
@@ -522,15 +528,15 @@ impl H2 {
     }
 
     /// When the oldest wait for request body bytes started, if a buffered
-    /// body comes (for the body timeout). A streamed body has no timeout:
-    /// a gRPC stream may be quiet for long.
+    /// or big body comes (for the body timeout). A gRPC body has no
+    /// timeout: a gRPC stream may be quiet for long.
     pub(crate) fn body_since(&self) -> Option<Instant> {
         if self.dead {
             return None; // `expire` does nothing then: no timer must wait
         }
         self.streams
             .values()
-            .filter_map(|s| s.recv.as_ref().filter(|r| !r.streamed).map(|r| r.last))
+            .filter_map(|s| s.recv.as_ref().filter(|r| timed(r)).map(|r| r.last))
             .min()
     }
 
@@ -589,19 +595,18 @@ impl H2 {
         for id in dull {
             self.reset(out, id, frame::CANCEL);
         }
-        let late: Vec<u32> = self
+        let late: Vec<(u32, bool)> = self
             .streams
             .iter()
             .filter(|(_, s)| {
                 s.recv
                     .as_ref()
-                    .is_some_and(|r| !r.streamed && r.last + timeout <= now)
+                    .is_some_and(|r| timed(r) && r.last + timeout <= now)
             })
-            .map(|(&id, _)| id)
+            .map(|(&id, s)| (id, s.answered))
             .collect();
-        for id in late {
-            self.reply(out, id, 408, false, date);
-            self.drop_stream(id);
+        for (id, answered) in late {
+            self.too_late(out, id, 408, answered, date);
         }
         self.settle(out);
     }
@@ -933,6 +938,7 @@ impl H2 {
             }
             return Err(conn_err(frame::STREAM_CLOSED));
         }
+        self.go_big(id, data.len(), end);
         if self.unacked + data.len() as u64 > UNACKED_CAP
             && self.streams[&id].streaming()
             && !self.evict(id, data.len() as u64, out)
@@ -953,6 +959,13 @@ impl H2 {
         // the body must have the length the request said (RFC 9113 8.1.1)
         if r.length.is_some_and(|l| got > l || (end && got < l)) {
             return Err(stream_err(frame::PROTOCOL_ERROR));
+        }
+        if r.big && got > r.max as u64 {
+            // a big body over its limit: it fails for Dart
+            let answered = s.answered;
+            self.spend()?;
+            self.too_late(out, id, 413, answered, date);
+            return Ok(());
         }
         if r.streamed {
             // to Dart at once. The stream window comes back on Dart's
@@ -1021,6 +1034,55 @@ impl H2 {
             r.window = STREAM_WINDOW;
         }
         Ok(())
+    }
+
+    /// A buffered body with no length that `n` more bytes take over
+    /// STREAM_MIN (but not over its limit) streams from now on: Dart gets
+    /// the record (`held`) and the bytes so far as the first part. Their
+    /// window comes back on Dart's acks, like for any streamed body.
+    fn go_big(&mut self, id: u32, n: usize, end: bool) {
+        if !self.stream_big {
+            return;
+        }
+        let Some(s) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let seq = s.seq;
+        let Some(r) = s.recv.as_mut() else {
+            return;
+        };
+        let got = r.data.len() + n;
+        if end || r.streamed || r.length.is_some() || got <= STREAM_MIN || got > r.max {
+            return;
+        }
+        debug_assert!(self.held.is_none(), "one request per frame");
+        r.streamed = true;
+        r.big = true;
+        let mut rec = std::mem::take(&mut r.rec);
+        let flags = u32::from_le_bytes(rec[8..12].try_into().unwrap()) | FLAG_STREAMED;
+        rec[8..12].copy_from_slice(&flags.to_le_bytes());
+        let body = std::mem::take(&mut r.data);
+        r.taken = body.len() as u64;
+        self.buffered -= body.len();
+        self.unacked += body.len() as u64;
+        s.rare().owed += body.len() as u64;
+        self.held = Some((rec, Vec::new()));
+        if !body.is_empty() {
+            self.to_dart.push((seq, BODY_PART, 0, body));
+        }
+    }
+
+    /// A known request whose body failed (too big, or no bytes for the
+    /// body timeout): `status` with RST_STREAM NO_ERROR when Dart did not
+    /// answer yet, else RST_STREAM CANCEL. Dart gets BODY_END 1 (see
+    /// `drop_stream`). A buffered body: Dart never knew it.
+    fn too_late(&mut self, out: &mut Vec<u8>, id: u32, status: u16, answered: bool, date: &[u8]) {
+        if answered {
+            self.reset(out, id, frame::CANCEL);
+        } else {
+            self.reply(out, id, status, false, date);
+            self.drop_stream(id);
+        }
     }
 
     /// `n` more streamed bytes for stream `id` would pass UNACKED_CAP:
@@ -1231,13 +1293,19 @@ impl H2 {
                 };
                 let length = req.length;
                 // no body limit: dox_grpc limits each message
-                let streamed = req.grpc && !end_stream;
-                if !streamed && length.is_some_and(|l| l > max as u64) {
+                let grpc = req.grpc && !end_stream;
+                if !grpc && length.is_some_and(|l| l > max as u64) {
                     // too big: say no before the body comes
                     self.spend()?;
                     self.reply(out, id, 413, false, date);
                     return Ok(());
                 }
+                // a big body streams too: Dart routes it before it is read
+                let big = self.stream_big
+                    && !grpc
+                    && !end_stream
+                    && length.is_some_and(|l| l > STREAM_MIN as u64);
+                let streamed = grpc || big;
                 let head = req.method == b"HEAD";
                 let flags = if streamed {
                     FLAG_H2 | FLAG_STREAMED
@@ -1260,6 +1328,7 @@ impl H2 {
                         streamed,
                         taken: 0,
                         acked: 0,
+                        big,
                     })
                 });
                 let s = Stream::new(*seq, self.peer_window, head, recv);
@@ -1443,7 +1512,7 @@ impl H2 {
             .max_body
             .max(self.max_multipart)
             .saturating_mul(BODY_STREAMS_CAP);
-        if !r.streamed || r.taken > 0 || h.len > r.max || self.buffered + h.len > cap {
+        if !r.streamed || r.big || r.taken > 0 || h.len > r.max || self.buffered + h.len > cap {
             return false;
         }
         r.streamed = false;
@@ -1462,7 +1531,7 @@ impl H2 {
 
     /// Dart consumed `n` bytes of the streamed body of request `seq`
     /// (BODY_ACK): the client may send them again.
-    pub(crate) fn ack(&mut self, seq: u32, n: u64, out: &mut Vec<u8>) {
+    pub(crate) fn ack(&mut self, seq: u32, n: u64, now: Instant, out: &mut Vec<u8>) {
         if self.dead {
             return;
         }
@@ -1482,7 +1551,12 @@ impl H2 {
             // never more than the client used: the window stays <= ours
             let used = (STREAM_WINDOW - r.window) as u64;
             r.acked = r.acked.saturating_add(n).min(used);
+            let stuck = r.window <= 0;
             give_back(out, id, r);
+            if stuck && r.window > 0 {
+                // the client waited for Dart: the body timeout starts again
+                r.last = now;
+            }
         } // else: the body ended, no more DATA comes
     }
 
@@ -2143,6 +2217,12 @@ fn each_line<'a>(lines: &'a [u8], mut f: impl FnMut(Vec<u8>, &'a [u8])) {
 
 /// Streamed body: gives the acked bytes back to the client (WINDOW_UPDATE)
 /// once they are [ACK_BATCH] or more.
+/// The body timeout runs: a buffered body, or a big one whose client may
+/// send (a closed window waits for Dart, not for the client).
+fn timed(r: &Recv) -> bool {
+    !r.streamed || (r.big && r.window > 0)
+}
+
 fn give_back(out: &mut Vec<u8>, id: u32, r: &mut Recv) {
     if r.acked >= ACK_BATCH {
         frame::write_window(out, id, r.acked as u32);

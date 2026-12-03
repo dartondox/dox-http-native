@@ -8,6 +8,9 @@ import 'dart:typed_data';
 import 'package:dox_http_native/dox_http_native.dart';
 import 'package:test/test.dart';
 
+/// what a read of `/late` saw
+Completer<String> lateRead = Completer<String>();
+
 /// test app: `/` hello, `/echo` the body back, `/who` the isolate name,
 /// `/headers` some request data as json, anything else 404.
 void handle(HttpRequest req) async {
@@ -26,6 +29,37 @@ void handle(HttpRequest req) async {
       // no other request is open: the answer must not wait for Rust
       await Future<void>.delayed(const Duration(milliseconds: 50));
       res.write('timer done');
+    case '/streamed':
+      // a big body comes in parts: how it came, and its length
+      // (a body over the limit fails: Rust answered 413 already)
+      int length = 0;
+      try {
+        await for (List<int> c in req) {
+          length += c.length;
+        }
+      } on HttpException {
+        length = -1;
+      }
+      res.write('${(req as NativeRequest).isStreamed} $length');
+    case '/pipe':
+      // the head goes out first, the body is read after: all of it comes
+      res.write('read ');
+      await res.flush();
+      int length = 0;
+      await for (List<int> c in req) {
+        length += c.length;
+      }
+      res.write('$length');
+    case '/late':
+      // the answer is all sent first: a read after it must not look whole
+      await res.close();
+      try {
+        await for (List<int> _ in req) {}
+        lateRead.complete('whole');
+      } on HttpException {
+        lateRead.complete('error');
+      }
+      return;
     case '/who':
       res.write(Isolate.current.debugName);
     case '/json':
@@ -1007,6 +1041,54 @@ void main() {
     chunked.add(List<int>.filled(5000, 1));
     expect((await chunked.close()).statusCode, 413);
   });
+
+  for (bool stream in <bool>[false, true]) {
+    test('streamBodies $stream: big bodies, early 404 and 413', () async {
+      NativeHttpServer big = await NativeHttpServer.bind(
+        0,
+        maxBodySize: 8 << 20,
+        streamBodies: stream,
+      );
+      big.listen(handle);
+      Future<String> post(String path, int size, {bool chunked = false}) async {
+        HttpClientRequest req = await client.post('127.0.0.1', big.port, path);
+        if (chunked) req.contentLength = -1;
+        req.add(List<int>.generate(size, (int i) => i & 0xff));
+        HttpClientResponse res = await req.close();
+        return '${res.statusCode} ${await utf8.decodeStream(res)}';
+      }
+
+      // a small body always comes whole. A big one streams only when on.
+      expect(await post('/streamed', 1000), '200 false 1000');
+      expect(await post('/streamed', 64 * 1024), '200 false 65536');
+      expect(await post('/streamed', 3 << 20), '200 $stream ${3 << 20}');
+      expect(
+        await post('/streamed', 3 << 20, chunked: true),
+        '200 $stream ${3 << 20}',
+      );
+      // the bytes come in order
+      HttpClientRequest req = await client.post('127.0.0.1', big.port, '/echo');
+      List<int> data = List<int>.generate(2 << 20, (int i) => (i * 7) & 0xff);
+      req.add(data);
+      HttpClientResponse res = await req.close();
+      List<int> back = <int>[for (List<int> c in await res.toList()) ...c];
+      expect(back, data);
+      // the head of the answer first, then the body: all of it
+      expect(await post('/pipe', 8 << 20), '200 read ${8 << 20}');
+      // the answer is done before the body is read
+      lateRead = Completer<String>();
+      expect(await post('/late', 6 << 20), startsWith('200'));
+      expect(await lateRead.future, stream ? 'error' : 'whole');
+      // no route: 404, and the client gets it
+      expect(await post('/nowhere', 6 << 20), startsWith('404'));
+      // over the limit: 413
+      expect(
+        await post('/streamed', 9 << 20, chunked: true),
+        startsWith('413'),
+      );
+      await big.close();
+    });
+  }
 
   test('multipart limit, 413 and idle body timeout', () async {
     NativeHttpServer small = await NativeHttpServer.bind(

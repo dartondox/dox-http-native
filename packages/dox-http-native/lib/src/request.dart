@@ -6,14 +6,24 @@ import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/response.dart';
 import 'package:dox_http_native/src/server.dart';
 
-/// [HttpRequest] for the native server. The whole body is already read
-/// (Rust stops at the size limit with 413), so the stream gives it at once.
+/// [HttpRequest] for the native server. A body of up to 64 KiB is already
+/// read (Rust stops at the size limit with 413), so the stream gives it at
+/// once. By default a bigger body is read first too.
 ///
-/// An HTTP/2 request with `content-type: application/grpc*` is different:
-/// its body comes in parts while the handler runs ([isStreamed]). The
-/// client may send more only after the listener took the parts, so a
-/// paused listener (or none) holds the client back. When the client
-/// resets the stream, the body stream ends with an [HttpException].
+/// With `streamBodies` on in [NativeHttpServer.bind], a bigger body (a
+/// `Content-Length` over 64 KiB, or a body with no length once it passes
+/// 64 KiB), HTTP/1.1 or HTTP/2, comes in parts while the handler runs
+/// ([isStreamed]). Without it, every body is read first. So the app routes the request before the
+/// body is read. The client may send more only after the listener took
+/// the parts (at most 1 MiB waits), so a paused listener (or none) holds
+/// the client back. The size limits and the body timeout of `bind` still
+/// apply. A handler that answers without reading the body (eg. 404 or 401)
+/// ends it: Rust drops the rest. When the body fails (over the limit, the
+/// body timeout, or the client resets the stream or goes away), the body
+/// stream ends with an [HttpException].
+///
+/// An HTTP/2 request with `content-type: application/grpc*` streams its
+/// body too, with no size limit and no body timeout.
 class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   NativeRequest(
     this.server,
@@ -85,9 +95,11 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   /// the request came over HTTP/2
   final bool _http2;
 
-  /// true when the body comes in parts as the handler runs (HTTP/2,
-  /// `content-type: application/grpc*`). Then [body] is empty: listen to
-  /// the request instead. It has no size limit and no body timeout.
+  /// true when the body comes in parts as the handler runs: a body over
+  /// 64 KiB with `streamBodies` on, or HTTP/2
+  /// `content-type: application/grpc*`. Then [body] is
+  /// empty: listen to the request instead. A gRPC body has no size limit
+  /// and no body timeout.
   final bool isStreamed;
 
   /// true when Rust found a valid WebSocket upgrade request (GET,
@@ -330,19 +342,30 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   }
 
   /// For the server: the body ended (BODY_END). [status] 0 is a clean end.
-  /// 2 means the response ended first (the handler answered before it read
-  /// all): also a clean end, with no error. Any other status: the stream
-  /// was reset (or the connection died): the parts not taken yet are
-  /// dropped and the body stream ends with an error.
+  /// 2 means the answer was all sent before the body ended: Rust drops
+  /// the rest. A listener that still reads gets an error, so a cut body
+  /// never looks whole. gRPC is the exception: its call ends with the
+  /// answer, and its request stream ends cleanly. Any other status: the
+  /// stream was reset (or the connection died): the parts not taken yet
+  /// are dropped and the body stream ends with an error.
   void bodyEnd(int status) {
     if (_ended) return;
     _ended = true;
-    if (status == 0 || status == 2) return _drainSoon();
+    if (status == 0 || (status == 2 && _isGrpc)) return _drainSoon();
     _waiting.clear();
     if (_cancelled) return;
-    _parts.addError(HttpException('stream reset', uri: uri));
+    _parts.addError(
+      HttpException(
+        status == 2 ? 'answer sent before the body was read' : 'stream reset',
+        uri: uri,
+      ),
+    );
     _parts.close();
   }
+
+  bool get _isGrpc =>
+      _http2 &&
+      (headers.value('content-type') ?? '').startsWith('application/grpc');
 
   /// In a microtask: the listener's code does not run inside `listen` or
   /// inside the message loop of the server.

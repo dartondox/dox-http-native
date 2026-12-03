@@ -55,6 +55,12 @@ external int doxBind(
   int resetRate,
 );
 
+/// Turns the streaming of request bodies over 64 KiB on or off for
+/// [handle]. Off (the default): each body is read whole first. Call it
+/// right after [doxBind].
+@Native<Void Function(Int64, Bool)>(symbol: 'dox_stream_bodies')
+external void doxStreamBodies(int handle, bool on);
+
 /// HTTPS: reads the PEM files at the UTF-8 paths [cert] and [key] and uses
 /// them for each new connection of [handle]. Call it right after
 /// [doxBind], and again to reload. Returns 0, or < 0 and nothing changes:

@@ -91,6 +91,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// with a bigger `Content-Length` and `Expect: 100-continue` gets 413
   /// before it is sent. Any other too big body is read and dropped first,
   /// so the client sees the 413 and not a reset.
+  /// With [streamBodies], a body over 64 KiB is not read before the handler
+  /// runs: it streams to the handler ([NativeRequest.isStreamed]), and Rust
+  /// holds at most 1 MiB of it. So a request to an unknown route, or one
+  /// that fails its auth check, never makes the server hold a whole
+  /// upload. The handler must then read the body from the request stream,
+  /// not from [NativeRequest.body]. Without it (the default), Rust reads
+  /// each body whole before the handler runs, up to the size limit.
   /// A client that sends no body bytes for [bodyTimeout] (idle time) gets
   /// 408. A slow but steady upload is fine.
   /// With [maxConnections], this server holds at most that many connections
@@ -146,6 +153,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     int? http2ResetBurst,
     int http2ResetRate = 100,
     TlsOptions? tls,
+    // NEXT MAJOR: make this the default, then remove the flag.
+    bool streamBodies = false,
   }) async {
     ensureAvailable();
     if (port < 0 || port > 65535) {
@@ -223,6 +232,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       http2ResetBurst ?? 0,
       http2ResetRate,
     );
+    if (handle > 0 && streamBodies) doxStreamBodies(handle, true);
     if (handle <= 0) {
       receive.close();
       int code = handle <= -1000 ? -(handle + 1000) : 0;
