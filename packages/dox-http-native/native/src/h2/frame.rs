@@ -260,10 +260,14 @@ pub(crate) fn settings(params: &[u8]) -> impl Iterator<Item = (u16, u32)> + '_ {
 
 /// Writes one frame.
 pub(crate) fn write(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, payload: &[u8]) {
-    let n = payload.len();
+    write_head(out, kind, flags, id, payload.len());
+    out.extend_from_slice(payload);
+}
+
+/// The 9 byte head of a frame whose `n` payload bytes the caller adds.
+pub(crate) fn write_head(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, n: usize) {
     out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8, kind, flags]);
     out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(payload);
 }
 
 pub(crate) fn write_settings(out: &mut Vec<u8>, params: &[(u16, u32)]) {

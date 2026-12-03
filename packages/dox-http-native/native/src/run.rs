@@ -69,20 +69,21 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use slab::Slab;
-use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, WebSocketContext};
-use tungstenite::{Error as WsError, Message, Utf8Bytes};
+use tungstenite::protocol::frame::coding::{CloseCode, Control, Data, OpCode};
 
+use crate::wsframe::{Codec, Fail, Got, write_frame};
+
+use crate::filepool;
 use crate::h2::{H2, PREFACE};
 use crate::tls::{self, Certs, Tls};
 use crate::{
-    BODY_END, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, Key, MAX_HEAD, MAX_RESERVE, MIN_QUEUE, POST,
-    REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT, STREAM_GONE, STREAM_SENT, WS_BINARY, WS_CLOSED,
-    WS_TEXT, WS_UNACKED, Zippers, bind, peer_bytes, post, rd16, rd32, unbind,
+    BODY_END, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, FILE_FAILED, FILE_SENT, Key, MAX_HEAD,
+    MAX_RESERVE, MIN_QUEUE, POST, REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT, STREAM_GONE,
+    STREAM_SENT, WS_BINARY, WS_CLOSED, WS_TEXT, WS_UNACKED, Zippers, bind, peer_bytes, post, rd16,
+    rd32, unbind,
 };
 
 const LISTENER: Token = Token(0);
@@ -102,7 +103,7 @@ const LINGER_MAX: usize = 1 << 20;
 const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Wait before the next accept after an error (eg. too many open files).
 const ACCEPT_RETRY: Duration = Duration::from_millis(10);
-/// Bytes not written yet before Rust gives tungstenite the next message.
+/// Bytes not written yet before the next queued message goes in.
 const WS_HOLD: usize = 64 * 1024;
 /// Most bytes one `ws_read` call takes from a socket. Then the socket
 /// waits for the next turn, so a client that sends many small frames (eg.
@@ -129,6 +130,35 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 pub(crate) const MAX_HEADERS: usize = 100;
 /// most bytes of a chunk size line, with its extensions
 const CHUNK_LINE: usize = 1024;
+/// HTTP/1.1 file answer: the most file bytes one read puts in the write
+/// buffer. The next read comes only once they are all written.
+const FILE_CHUNK: usize = 64 * 1024;
+/// Most new TLS connections whose signing handshake step runs in one
+/// `dox_run` call (see `Tls::may_sign`). That step signs with the private key:
+/// about 1 ms of CPU for RSA 2048. With no limit, a burst of new TLS
+/// connections (eg. 4,096 at once) did all of them in one call of seconds.
+/// The first request of each connection comes with the client's Finished,
+/// one turn later, so it waited for the whole burst, and the requests of
+/// open connections waited too. The rest stay queued (in order) for the
+/// next call, which comes at once (see `dox_run`), so a handshake waits
+/// at most some calls, never for ever. 16 is about 16 ms of RSA work per
+/// call. Plain connections, the later handshake steps (the client's
+/// Finished) and TLS connections after their handshake do not count.
+const HANDSHAKES_PER_CALL: usize = 16;
+/// Most file bytes one connection reads in one `dox_run` call. A client
+/// that reads as fast as the loop writes (eg. a proxy on the same host)
+/// never fills its socket, so without it one big file would hold the loop
+/// until its end. Past it, the connection goes on in the next `dox_run`
+/// call (see `Core::again`), after the others had their turn.
+/// Only what the OS has in memory counts here: the rest is read by the pool
+/// (see filepool.rs), which the loop does not wait for.
+const FILE_TURN: u64 = 1 << 20;
+/// Bytes the kernel holds unsent per connection that sends files.
+#[cfg(target_os = "linux")]
+const UNSENT: u32 = 128 << 10;
+/// A file answer with gzip is read whole (Dart asks for it only below
+/// 64 KiB, see `NativeResponse.addFile`). A bigger one gets 404.
+const ZIP_FILE_MAX: u64 = 1 << 20;
 
 /// A chunk size line or a trailer block has a control byte that is not a
 /// tab or a `\r\n` pair. A lone `\n` (or `\r`) ends a line for some proxies,
@@ -164,6 +194,452 @@ struct Slot {
     stream: Option<(u64, Tail)>,
     /// stream body bytes in `out`, told to Dart once they are written
     unsent: u64,
+    /// a file answer (kind 11): read into `wbuf` once this slot is in
+    /// front and `wbuf` is written (see `Conn::fill_file`)
+    file: Option<Box<FileSrc>>,
+}
+
+/// The file of a file answer (kind 11). Rust opens it when the record
+/// comes and reads it a part at a time, only when the connection can take
+/// the part: HTTP/1.1 when the write buffer is all written, HTTP/2 when
+/// the stream has its turn, the windows allow and less than `HOLD` waits
+/// to be written. So the file bytes in memory stay at about one part per
+/// connection, not one per answer.
+///
+/// A read on the loop takes only what the OS has in memory (Linux:
+/// `RWF_NOWAIT`, or `mincore` where a file system has no `RWF_NOWAIT`). All
+/// else, and all reads on other systems, go to the pool (filepool.rs): the
+/// loop goes on, and the connection when the bytes are there. No
+/// sendfile(2): TLS and HTTP/2 can not use it, and one
+/// path for all is simpler. Dropping it closes the file: the connection,
+/// the slot or the stream that holds it owns it, so a close, a shutdown
+/// or a stream reset never leaks the file descriptor.
+pub(crate) struct FileSrc {
+    file: Arc<std::fs::File>,
+    now: filepool::Now,
+    at: u64,
+    /// bytes still to send
+    pub(crate) left: u64,
+    /// Dart's stream id: the end goes to Dart as STREAM_GONE with a code
+    pub(crate) sid: u64,
+    /// a read of the pool is in progress
+    pub(crate) waits: bool,
+    /// bytes the pool read, `data[used..]` is not taken yet
+    data: filepool::Held,
+    used: usize,
+    group: u64,
+    /// no read of the pool yet
+    first: bool,
+    /// the pool found the end of the file or an error
+    bad: bool,
+    idx: usize,
+    home: Option<Arc<filepool::Home>>,
+}
+
+/// What [FileSrc::take] gave.
+pub(crate) enum Took {
+    /// this many bytes (maybe fewer than asked for)
+    Some(usize),
+    /// not in memory: the pool reads it, and the connection goes on then
+    Wait,
+    /// the file is shorter than it was, or a read failed
+    Fail,
+}
+
+impl FileSrc {
+    /// Opens `path` (UTF-8) at `start`. None when it can not be opened or
+    /// is not a file.
+    fn open(path: &[u8], start: u64, len: u64, sid: u64) -> Option<Box<Self>> {
+        let file = Self::raw_open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None; // eg. a folder or a FIFO
+        }
+        Some(Box::new(FileSrc {
+            file: Arc::new(file),
+            now: filepool::Now::new(&meta),
+            at: start,
+            left: len,
+            sid,
+            waits: false,
+            data: filepool::Held::default(),
+            used: 0,
+            group: 0,
+            first: true,
+            bad: false,
+            idx: 0,
+            home: None,
+        }))
+    }
+
+    fn raw_open(path: &[u8]) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        let path = std::path::Path::new(
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path),
+        );
+        #[cfg(not(unix))]
+        let path =
+            std::path::Path::new(std::str::from_utf8(path).map_err(|_| ErrorKind::InvalidInput)?);
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        // a FIFO would block the open until a writer comes: O_NONBLOCK
+        // opens it at once, and the check below refuses it. A regular
+        // file reads the same with it. O_NOCTTY: a terminal never becomes
+        // the controlling terminal of the process.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut open,
+            libc::O_NONBLOCK | libc::O_NOCTTY,
+        );
+        open.open(path)
+    }
+
+    /// A file answer of a file Dart opened before (`dox_file_open`).
+    fn opened(o: Opened, start: u64, len: u64, sid: u64) -> Box<Self> {
+        let mut data = o.data;
+        if start > 0 {
+            data = filepool::Held::default();
+        }
+        data.v.truncate(len.min(usize::MAX as u64) as usize);
+        Box::new(FileSrc {
+            file: Arc::new(o.file),
+            now: o.now,
+            at: start,
+            left: len,
+            sid,
+            waits: false,
+            data,
+            used: 0,
+            group: o.group,
+            first: true,
+            bad: false,
+            idx: 0,
+            home: None,
+        })
+    }
+
+    /// Frees the bytes that the open read: the answer reads them again
+    /// when it is its turn. Only before the first [take].
+    fn unload(&mut self) {
+        debug_assert_eq!(self.used, 0);
+        self.data = filepool::Held::default();
+    }
+
+    /// Appends up to `k` bytes (at most `left`) to `out`. Never waits for
+    /// the disk: what is not in memory is read by the pool, at most `room`.
+    pub(crate) fn take(&mut self, out: &mut Vec<u8>, k: usize, room: usize) -> Took {
+        if self.waits {
+            return Took::Wait;
+        }
+        let have = self.data.v.len() - self.used;
+        if have > 0 {
+            let n = k.min(have);
+            out.extend_from_slice(&self.data.v[self.used..self.used + n]);
+            self.used += n;
+            if n == have {
+                self.data = filepool::Held::default();
+                self.used = 0;
+            }
+            self.at += n as u64;
+            self.left -= n as u64;
+            return Took::Some(n);
+        }
+        if self.bad {
+            return Took::Fail;
+        }
+        let Some(home) = &self.home else {
+            // tests and fuzz: no pool
+            let at = self.left;
+            return if self.read(out, k) {
+                Took::Some((at - self.left) as usize)
+            } else {
+                Took::Fail
+            };
+        };
+        let at = out.len();
+        out.resize(at + k, 0);
+        match self
+            .now
+            .read(&self.file, &mut out[at..], self.at, self.left)
+        {
+            Some(Ok(0)) | Some(Err(_)) => {
+                out.truncate(at);
+                Took::Fail
+            }
+            Some(Ok(n)) => {
+                out.truncate(at + n);
+                self.at += n as u64;
+                self.left -= n as u64;
+                Took::Some(n)
+            }
+            None => {
+                out.truncate(at);
+                self.waits = true;
+                filepool::submit(filepool::Work::Read(filepool::Job {
+                    home: home.clone(),
+                    idx: self.idx,
+                    sid: self.sid,
+                    file: self.file.clone(),
+                    at: self.at,
+                    len: self
+                        .left
+                        .min(FILE_CHUNK as u64)
+                        .min(room.max(filepool::SMALL) as u64) as usize,
+                    group: self.group,
+                    first: std::mem::take(&mut self.first),
+                }));
+                Took::Wait
+            }
+        }
+    }
+
+    /// The pool's read is done.
+    fn got(&mut self, data: Option<filepool::Held>) {
+        self.waits = false;
+        match data {
+            Some(d) if !d.v.is_empty() => self.data = d,
+            _ => self.bad = true,
+        }
+    }
+
+    /// Appends the next `k` bytes (at most `left`) of the file to `out`.
+    /// False when the file ends before them (it is shorter than it was)
+    /// or a read fails: `out` then has only the bytes read.
+    pub(crate) fn read(&mut self, out: &mut Vec<u8>, k: usize) -> bool {
+        let at = out.len();
+        out.resize(at + k, 0);
+        let got = filepool::read_at(&self.file, &mut out[at..], self.at).unwrap_or(0);
+        out.truncate(at + got);
+        self.at += got as u64;
+        self.left -= got as u64;
+        got == k
+    }
+}
+
+/// Answers of one connection, in line, that keep the bytes that their open
+/// read (up to 64 KiB each). The ones after them read again at their turn.
+const PRELOADS: usize = 4;
+
+/// A file that Dart opened, see `dox_file_open`.
+pub(crate) struct Opened {
+    file: std::fs::File,
+    now: filepool::Now,
+    /// the first bytes: the whole file when it is small, else none
+    data: filepool::Held,
+    group: u64,
+    size: u64,
+    /// milliseconds since 1970
+    changed: i64,
+    /// its place in the list of paths
+    which: i64,
+}
+
+/// A file up to this size is read with its open.
+const READ_WITH_OPEN: u64 = 64 << 10;
+
+/// A regular file, or the error kind. `cached`: only when no disk is
+/// needed (Linux `openat2`), else `WouldBlock`.
+fn open_one(path: &[u8], cached: bool) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    #[cfg(target_os = "linux")]
+    let opened = if cached {
+        use std::os::fd::FromRawFd;
+        let name = std::ffi::CString::new(path)?;
+        // SAFETY: all zero is a valid open_how
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY) as u64;
+        how.resolve = libc::RESOLVE_CACHED;
+        // SAFETY: `name` and `how` live until the call returns
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            // These are the answer, also without the cache. All else (EAGAIN:
+            // the disk is needed, an old kernel, seccomp, a rare error): the
+            // pool finds out.
+            return Err(match e.raw_os_error() {
+                Some(
+                    libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG | libc::EACCES | libc::ELOOP,
+                ) => e,
+                _ => ErrorKind::WouldBlock.into(),
+            });
+        }
+        // SAFETY: a new fd that only we have
+        Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+    } else {
+        FileSrc::raw_open(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = if cached {
+        Err(ErrorKind::WouldBlock.into())
+    } else {
+        FileSrc::raw_open(path)
+    };
+    // Windows can not open a folder: it is "not there", as elsewhere
+    #[cfg(not(unix))]
+    if opened.is_err() && std::str::from_utf8(path).is_ok_and(|p| std::path::Path::new(p).is_dir())
+    {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let file = opened?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    Ok((file, meta))
+}
+
+/// `paths`: NUL between them. The first one must open. The file is the
+/// first of the others that opens, else the first one.
+fn open_paths(paths: &[u8], read: bool, cached: bool, group: u64) -> std::io::Result<Box<Opened>> {
+    let mut list = paths.split(|b| *b == 0);
+    let mut got = open_one(list.next().unwrap_or(b""), cached)?;
+    let mut which = 0;
+    for (i, path) in list.enumerate() {
+        match open_one(path, cached) {
+            Ok(one) => {
+                got = one;
+                which = i as i64 + 1;
+                break;
+            }
+            Err(e) if cached && e.kind() == ErrorKind::WouldBlock => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let (file, meta) = got;
+    let size = meta.len();
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    let mut now = filepool::Now::new(&meta);
+    let mut data = filepool::Held::default();
+    if read && size > 0 && size <= READ_WITH_OPEN && !filepool::full() {
+        data = filepool::Held::new(size as usize);
+        let n = if cached {
+            match now.read(&file, &mut data.v, 0, size) {
+                Some(Ok(n)) if n as u64 == size => n,
+                _ => return Err(ErrorKind::WouldBlock.into()),
+            }
+        } else {
+            filepool::read_at(&file, &mut data.v, 0)?
+        };
+        data.v.truncate(n);
+    }
+    Ok(Box::new(Opened {
+        group,
+        file,
+        now,
+        data,
+        size,
+        changed,
+        which,
+    }))
+}
+
+/// The answer for Dart: pointer (0: not there, -1: can not be opened),
+/// size, change time, which path, 1 when all its bytes are read.
+fn open_answer(r: std::io::Result<Box<Opened>>) -> [i64; 5] {
+    match r {
+        Ok(o) => {
+            let (size, changed, which) = (o.size as i64, o.changed, o.which);
+            let loaded = i64::from(size > 0 && o.data.v.len() as i64 == size);
+            [Box::into_raw(o) as i64, size, changed, which, loaded]
+        }
+        // a name that can not be a file (too long, bad on Windows) is not
+        // there either
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+            ) =>
+        {
+            [0; 5]
+        }
+        Err(_) => [-1, 0, 0, 0, 0],
+    }
+}
+
+/// On a pool thread: opens, and posts the answer to Dart.
+pub(crate) fn open_done(o: filepool::Open) {
+    let a = open_answer(open_paths(&o.paths, o.read, false, o.group));
+    let mut msg = [0u8; 48];
+    msg[..8].copy_from_slice(&o.token.to_le_bytes());
+    for (i, v) in a.iter().enumerate() {
+        msg[8 + i * 8..16 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    if !post(o.port, &msg) && a[0] > 0 {
+        // the isolate is gone
+        // SAFETY: made by `open_answer`, Dart never saw it
+        drop(unsafe { Box::from_raw(a[0] as *mut Opened) });
+    }
+}
+
+/// Opens a file for Dart (see `open_paths`). True: `out` (5 x i64) has the
+/// answer, no disk was needed. False: the pool opens it, and the answer
+/// comes to `port` as `token` and the same 5 values.
+///
+/// # Safety
+/// `paths` has `len` bytes, `out` has room for 5 x i64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dox_file_open(
+    paths: *const u8,
+    len: i64,
+    read: bool,
+    port: i64,
+    token: i64,
+    root: i64,
+    conn: i64,
+    out: *mut i64,
+) -> bool {
+    let paths = unsafe { std::slice::from_raw_parts(paths, len as usize) };
+    // the start of the path that names the folder (FNV-1a)
+    let mut group = 0u64;
+    for b in &paths[..(root as usize).min(paths.len())] {
+        group = (group ^ u64::from(*b))
+            .wrapping_mul(0x100_0000_01b3)
+            .wrapping_add(1);
+    }
+    match open_paths(paths, read, true, group) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            filepool::submit(filepool::Work::Open(filepool::Open {
+                paths: paths.to_vec(),
+                read,
+                port,
+                token,
+                group,
+                conn: conn as u64,
+            }));
+            false
+        }
+        r => {
+            let a = open_answer(r);
+            unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), out, 5) };
+            true
+        }
+    }
+}
+
+/// Most file pool threads of one folder, 1 to 64. For the whole process.
+#[unsafe(no_mangle)]
+pub extern "C" fn dox_file_threads(n: i64) {
+    filepool::set_threads(n.max(1) as usize);
+}
+
+/// Closes a file of `dox_file_open` that was not sent.
+///
+/// # Safety
+/// `file` is from `dox_file_open` and was not sent or closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dox_file_close(file: *mut std::ffi::c_void) {
+    drop(unsafe { Box::from_raw(file as *mut Opened) });
 }
 
 /// How a streamed body is framed and how it ends.
@@ -327,11 +803,11 @@ enum Chunk {
 
 /// A WebSocket of a connection.
 struct Ws {
-    ctx: WebSocketContext,
+    codec: Codec,
     id: u64,
     max: usize,
-    /// messages from Dart that tungstenite does not have yet
-    queue: VecDeque<Message>,
+    /// messages from Dart that wait for room in the write buffer
+    queue: VecDeque<Out>,
     bytes: usize,
     cap: usize,
     /// the 101 answer is written: frames flow
@@ -415,6 +891,19 @@ struct Conn {
     /// writes that wait: when they last made progress. No progress for
     /// [SEND_WAIT] closes the connection (HTTP and WebSocket).
     stuck: Option<Instant>,
+    /// bytes in `wbuf` of a connection that sends files
+    held: filepool::Count,
+    /// [UNSENT] is set
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    low: bool,
+    /// HTTP/1.1 file bytes read so far (see [FILE_TURN])
+    file_read: u64,
+    /// the `Core::turn` of `turn_read`, and the file bytes read (both
+    /// protocols) when that turn began for this connection
+    turn: u64,
+    turn_read: u64,
+    /// the `Core::turn` that put it in `Core::again`, 0: not in it
+    again: u64,
 }
 
 /// What parsing the next request gave.
@@ -632,6 +1121,37 @@ fn external(data: Vec<u8>) -> [u8; 24] {
     out
 }
 
+/// Hash of the ids that Dart picks (stream and WebSocket ids): they count
+/// up, and no client chooses them, so no SipHash (HashDoS) is needed. A
+/// lookup runs for each WebSocket message. The multiply spreads the counter
+/// over the high bits, which the table uses.
+#[derive(Default, Clone, Copy)]
+struct IdHash;
+
+impl std::hash::BuildHasher for IdHash {
+    type Hasher = IdHasher;
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher(0)
+    }
+}
+
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 /// The size of a record whose body was read apart from its head (see
 /// [put_body]).
 fn body_size(rec: usize, body: usize) -> usize {
@@ -744,7 +1264,7 @@ impl Drop for Msgs {
     }
 }
 
-/// Reads from the socket, writes to the write buffer: tungstenite never
+/// Reads from the socket, writes to the write buffer: the codec never
 /// waits on a write, Rust writes the buffer itself.
 struct WsIo<'a> {
     sock: &'a TcpStream,
@@ -752,6 +1272,10 @@ struct WsIo<'a> {
     out: &'a mut Vec<u8>,
     /// bytes it may still read in this turn
     left: usize,
+    /// the peer hung up: read on to the end
+    hup: bool,
+    /// a short read emptied the socket, see `read`
+    drained: bool,
 }
 
 impl Read for WsIo<'_> {
@@ -761,12 +1285,22 @@ impl Read for WsIo<'_> {
             // socket again
             return Err(ErrorKind::WouldBlock.into());
         }
+        if self.drained {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let max = buf.len().min(self.left);
         let mut sock = self.sock;
         let k = match self.tls {
             None => sock.read(&mut buf[..max])?,
             Some(t) => tls::read(t, &mut sock, &mut buf[..max])?,
         };
+        // a short read: the socket is empty now. New bytes give a new edge,
+        // so no extra read that ends in WouldBlock (like `Conn::read`). Not
+        // on TLS: rustls may have read only a part of it. Not on Windows:
+        // mio there asks for new events only after a WouldBlock.
+        if k > 0 && k < max && !self.hup && self.tls.is_none() && !cfg!(windows) {
+            self.drained = true;
+        }
         self.left -= k;
         Ok(k)
     }
@@ -783,24 +1317,32 @@ impl Write for WsIo<'_> {
     }
 }
 
-/// (code, reason) of a close frame. No frame is 1005 (no status), like dart:io.
-fn close_parts(frame: Option<CloseFrame>) -> (u16, Vec<u8>) {
-    frame.map_or((1005, Vec::new()), |f| {
-        (u16::from(f.code), f.reason.as_bytes().to_vec())
-    })
+/// A message from Dart that waits for room in the write buffer.
+enum Out {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Ping,
+    /// no code: an empty close frame
+    Close(Option<u16>, Vec<u8>),
 }
 
-fn close_frame(code: CloseCode) -> Option<CloseFrame> {
-    Some(CloseFrame {
-        code,
-        reason: Utf8Bytes::from_static(""),
-    })
+impl Out {
+    fn len(&self) -> usize {
+        match self {
+            Out::Text(b) | Out::Binary(b) | Out::Close(_, b) => b.len(),
+            Out::Ping => 0,
+        }
+    }
+}
+
+fn close_out(code: CloseCode) -> Out {
+    Out::Close(Some(u16::from(code)), Vec::new())
 }
 
 impl Ws {
     fn new(id: u64, max: usize, now: Instant) -> Self {
         Ws {
-            ctx: WebSocketContext::new(Role::Server, None),
+            codec: Codec::new(&[], max),
             id,
             max,
             queue: VecDeque::new(),
@@ -820,7 +1362,7 @@ impl Ws {
     /// Queues Dart's close with `code` (eg. 1001 on a shutdown).
     fn close(&mut self, code: CloseCode) {
         if self.closing.is_none() && !self.told {
-            self.queue.push_back(Message::Close(close_frame(code)));
+            self.queue.push_back(close_out(code));
         }
     }
 }
@@ -858,11 +1400,33 @@ impl Conn {
             since: now,
             timer: None,
             stuck: None,
+            held: filepool::Count::default(),
+            low: false,
+            file_read: 0,
+            turn: 0,
+            turn_read: 0,
+            again: 0,
         }
     }
 
     fn pending(&self) -> usize {
         self.wbuf.len() - self.wpos
+    }
+
+    /// The index of the slot of request `seq`, or None. The seqs of a
+    /// connection go up, but can have gaps: one counter serves all
+    /// connections, and each takes a run of them per turn. With no gap,
+    /// `seq - first` is the index (the usual case: one lookup, as before).
+    /// Else the slot is before it, found by a binary search.
+    fn slot(&self, seq: u32) -> Option<usize> {
+        let first = self.slots.front()?.seq;
+        let off = seq.wrapping_sub(first);
+        if self.slots.get(off as usize).is_some_and(|s| s.seq == seq) {
+            return Some(off as usize);
+        }
+        self.slots
+            .binary_search_by_key(&off, |s| s.seq.wrapping_sub(first))
+            .ok()
     }
 
     /// TLS after the handshake, with no partial request: an end of the
@@ -945,7 +1509,13 @@ impl Conn {
                     // a short read: the socket is empty now. New bytes give
                     // a new edge, so no extra read that ends in WouldBlock.
                     // Not on TLS: rustls may have read only a part of it.
-                    if self.rlen < self.rbuf.len() && !self.hup && self.tls.is_none() {
+                    // Not on Windows: mio there asks for new events only
+                    // after a WouldBlock, so the socket would hang.
+                    if self.rlen < self.rbuf.len()
+                        && !self.hup
+                        && self.tls.is_none()
+                        && !cfg!(windows)
+                    {
                         return true;
                     }
                 }
@@ -1058,6 +1628,64 @@ impl Conn {
         }
     }
 
+    /// HTTP/1.1: a file answer is in front and has bytes due.
+    fn file_due(&self) -> bool {
+        self.h2.is_none()
+            && self
+                .slots
+                .front()
+                .is_some_and(|s| s.file.as_ref().is_some_and(|f| !f.waits))
+    }
+
+    /// HTTP/1.1: reads the next part of the file answer in front into
+    /// `wbuf`, only when `wbuf` is all written. So a connection holds at
+    /// most [FILE_CHUNK] file bytes. At the end of the file the slot is
+    /// done and the answers after it move up. A file that ends early cuts
+    /// the connection after the bytes read, like a streamed body that
+    /// failed: the client sees the body is not whole.
+    fn fill_file(&mut self, msgs: &mut Msgs) {
+        if self.pending() > 0 || self.h2.is_some() {
+            return;
+        }
+        let Some(s) = self.slots.front_mut() else {
+            return;
+        };
+        let Some(f) = s.file.as_mut() else {
+            return;
+        };
+        if !s.out.is_empty() {
+            // its head waits in the slot: `pump` moves it first
+            return self.pump();
+        }
+        let most = if filepool::full() {
+            filepool::SMALL
+        } else {
+            FILE_CHUNK
+        };
+        let k = f.left.min(most as u64) as usize;
+        let whole = match f.take(&mut self.wbuf, k, usize::MAX) {
+            Took::Wait => return,
+            Took::Some(n) => {
+                self.file_read += n as u64;
+                true
+            }
+            Took::Fail => false,
+        };
+        if whole && f.left > 0 {
+            return;
+        }
+        msgs.push(
+            f.sid,
+            STREAM_GONE,
+            if whole { FILE_SENT } else { FILE_FAILED },
+            b"",
+        );
+        s.file = None;
+        s.done = true;
+        s.close |= !whole;
+        self.pump();
+    }
+
     /// Moves the answers that are next in order to `wbuf`.
     fn pump(&mut self) {
         while let Some(front) = self.slots.front_mut() {
@@ -1147,6 +1775,10 @@ impl Conn {
         };
         render(&mut out, status, b"", b"", date, w);
         self.slots.push_back(Slot {
+            // after the last seq, so the seqs stay in order for `slot`
+            // (also across a wrap). The connection closes: no request
+            // gets this seq on it.
+            seq: self.slots.back().map_or(0, |s| s.seq.wrapping_add(1)),
             out,
             done: true,
             answered: true,
@@ -1188,7 +1820,22 @@ impl Conn {
         }
         if let Some(h2) = self.h2.as_mut() {
             loop {
-                if let Some((rec, body)) = h2.held.take() {
+                if let Some((mut rec, mut body)) = h2.held.take() {
+                    let mut dropped = false;
+                    if h2.take_whole(
+                        &mut rec,
+                        &self.rbuf[..self.rlen],
+                        &mut self.rpos,
+                        &mut self.wbuf,
+                        seq,
+                        date,
+                        now,
+                        &mut dropped,
+                    ) {
+                        body = h2.held.take().unwrap().1;
+                    } else if dropped {
+                        continue;
+                    }
                     let size = body_size(rec.len(), body.len());
                     if inb.len() - *n < size {
                         h2.held = Some((rec, body));
@@ -1695,9 +2342,9 @@ struct Core {
     timers: BinaryHeap<Reverse<(Instant, usize)>>,
     msgs: Msgs,
     /// open streamed bodies: stream id to (connection, request seq)
-    streams: HashMap<u64, (usize, u32)>,
+    streams: HashMap<u64, (usize, u32), IdHash>,
     /// WebSockets: ws id to connection
-    wss: HashMap<u64, usize>,
+    wss: HashMap<u64, usize, IdHash>,
     /// WebSockets that stopped reading until Dart acknowledges
     ws_paused: Vec<usize>,
     /// a graceful shutdown runs
@@ -1709,6 +2356,7 @@ struct Core {
     waker: Arc<Waker>,
     zip: Option<mpsc::Sender<Job>>,
     zipped: Arc<Mutex<Vec<Zipped>>>,
+    files: Arc<filepool::Home>,
     /// gzips here when the helper thread could not start
     zippers: Option<Zippers>,
     /// the read buffer lent to each connection in turn (see `Conn::lend`).
@@ -1721,6 +2369,19 @@ struct Core {
     touched: Vec<usize>,
     /// HTTPS: the certificate for new connections (see tls.rs)
     certs: Option<Arc<Certs>>,
+    /// connections with file bytes due that used up their [FILE_TURN]:
+    /// served again in the next `run`. No writable event would come: their
+    /// write buffer is empty.
+    /// With the `turn` that added it: another connection that got the
+    /// index meanwhile has another one, so a stale entry does nothing.
+    again: Vec<(usize, u64)>,
+    /// signing handshake steps in this `run` (see [HANDSHAKES_PER_CALL])
+    handshakes: usize,
+    /// counts the `run` calls (see [FILE_TURN])
+    turn: u64,
+    /// messages had no room in the last `fill`: the next one carries only
+    /// messages (see there)
+    msgs_left: bool,
 }
 
 impl Core {
@@ -1752,12 +2413,16 @@ impl Core {
             now: Instant::now(),
             timers: BinaryHeap::new(),
             msgs: Msgs::default(),
-            streams: HashMap::new(),
-            wss: HashMap::new(),
+            streams: HashMap::default(),
+            wss: HashMap::default(),
             ws_paused: Vec::new(),
             draining: false,
             done_sent: false,
             stopped: false,
+            files: Arc::new(filepool::Home {
+                done: Mutex::default(),
+                waker: waker.clone(),
+            }),
             waker,
             zip: None,
             zipped: Arc::new(Mutex::new(Vec::new())),
@@ -1767,6 +2432,10 @@ impl Core {
             dead: Vec::new(),
             touched: Vec::new(),
             certs: None,
+            again: Vec::new(),
+            handshakes: 0,
+            turn: 0,
+            msgs_left: false,
         })
     }
 
@@ -1821,7 +2490,10 @@ impl Core {
         let _ = self.poll.registry().deregister(&mut c.sock);
         self.wpool.keep(std::mem::take(&mut c.wbuf));
         for s in &c.slots {
-            if let Some((sid, _)) = s.stream
+            if let Some(f) = &s.file {
+                // the file closes with the connection
+                self.msgs.push(f.sid, STREAM_GONE, 0, b"");
+            } else if let Some((sid, _)) = s.stream
                 && self.streams.remove(&sid).is_some()
             {
                 self.msgs.push(sid, STREAM_GONE, 0, b"");
@@ -1847,6 +2519,12 @@ impl Core {
                 if self.streams.remove(&sid).is_some() {
                     self.msgs.push(sid, STREAM_GONE, 0, b"");
                 }
+            }
+            for (sid, code) in h2.files_done.drain(..) {
+                self.msgs.push(sid, STREAM_GONE, code, b"");
+            }
+            for sid in h2.files() {
+                self.msgs.push(sid, STREAM_GONE, 0, b"");
             }
         }
         if let Some(ws) = c.ws {
@@ -1919,7 +2597,7 @@ impl Core {
                     Due::Ping => {
                         let ws = c.ws.as_mut().unwrap();
                         ws.pinged = Some(now);
-                        ws.queue.push_front(Message::Ping(Bytes::new()));
+                        ws.queue.push_front(Out::Ping);
                         self.service(idx);
                     }
                     Due::Pong => {
@@ -2088,16 +2766,10 @@ impl Core {
         if c.switch {
             c.switch = false;
             let ws = c.ws.as_mut().expect("accepted");
-            let part = c.rbuf[c.rpos..c.rlen].to_vec();
+            ws.codec = Codec::new(&c.rbuf[c.rpos..c.rlen], ws.max);
             c.rpos = 0;
             c.rlen = 0;
             c.rbuf = Vec::new();
-            let config = WebSocketConfig::default()
-                .max_message_size(Some(ws.max))
-                .max_frame_size(Some(ws.max))
-                .read_buffer_size(READ_ROOM)
-                .write_buffer_size(0);
-            ws.ctx = WebSocketContext::from_partially_read(part, Role::Server, Some(config));
             ws.live = true;
             ws.heard = now;
             if draining {
@@ -2113,34 +2785,27 @@ impl Core {
         let c = &mut self.conns[idx];
         let mut close_started = false;
         if c.live_ws() {
-            let Conn {
-                ws,
-                sock,
-                tls,
-                wbuf,
-                wpos,
-                ..
-            } = c;
+            let Conn { ws, wbuf, wpos, .. } = c;
             let ws = ws.as_mut().unwrap();
             while wbuf.len() - *wpos < WS_HOLD
                 && ws.closing.is_none()
                 && let Some(m) = ws.queue.pop_front()
             {
                 ws.bytes = ws.bytes.saturating_sub(m.len());
-                let mut io = WsIo {
-                    sock,
-                    tls: &mut *tls,
-                    out: &mut *wbuf,
-                    left: 0,
-                };
-                if let Message::Close(frame) = m {
-                    let _ = ws.ctx.close(&mut io, frame);
-                    ws.closing = Some(now);
-                    ws.queue.clear();
-                    ws.bytes = 0;
-                    close_started = true;
-                } else {
-                    let _ = ws.ctx.write(&mut io, m);
+                if ws.codec.done() && !matches!(m, Out::Close(..)) {
+                    continue; // the peer closed: nothing more goes out
+                }
+                match m {
+                    Out::Close(code, reason) => {
+                        ws.codec.close(wbuf, code, &reason);
+                        ws.closing = Some(now);
+                        ws.queue.clear();
+                        ws.bytes = 0;
+                        close_started = true;
+                    }
+                    Out::Text(b) => write_frame(wbuf, OpCode::Data(Data::Text), &b),
+                    Out::Binary(b) => write_frame(wbuf, OpCode::Data(Data::Binary), &b),
+                    Out::Ping => write_frame(wbuf, OpCode::Control(Control::Ping), &[]),
                 }
             }
         }
@@ -2148,18 +2813,42 @@ impl Core {
         let written = c.written;
         let data = c.h2.as_ref().map_or(0, |h| h.data_sent);
         self.wpool.lend(&mut c.wbuf);
+        // the file bytes of this connection in this `run` (see FILE_TURN)
+        let file_read = |c: &Conn| c.file_read + c.h2.as_ref().map_or(0, |h| h.file_read);
+        if c.turn != self.turn {
+            c.turn = self.turn;
+            c.turn_read = file_read(c);
+        }
+        // this connection's share of the call is used
+        let used = |c: &Conn| file_read(c) - c.turn_read >= FILE_TURN;
         loop {
+            let spent = used(c);
             if let Some(h2) = c.h2.as_mut() {
-                h2.send(&mut c.wbuf, c.wpos, c.written, &mut c.marks);
+                if !spent {
+                    h2.send(&mut c.wbuf, c.wpos, c.written, &mut c.marks);
+                }
+            } else if !spent {
+                c.fill_file(&mut self.msgs);
             }
             if c.unsent() && !c.flush() {
                 self.kill(idx);
                 return;
             }
-            // HTTP/2: all written, and more DATA may go now
-            if c.pending() > 0 || !c.h2.as_ref().is_some_and(|h| h.can_send()) {
+            // all written, and more DATA (HTTP/2) or file bytes may go now
+            if c.pending() > 0 || !(c.h2.as_ref().is_some_and(|h| h.can_send()) || c.file_due()) {
                 break;
             }
+            if used(c) {
+                // the others first: on in the next call
+                if c.again == 0 {
+                    c.again = self.turn;
+                    self.again.push((idx, self.turn));
+                }
+                break;
+            }
+        }
+        if c.held.any() || file_read(c) > c.turn_read {
+            c.held.set(c.pending());
         }
         // all written: the buffer goes back to the core
         self.wpool.give(&mut c.wbuf, &mut c.wpos);
@@ -2177,6 +2866,9 @@ impl Core {
             for seq in h2.gone.drain(..) {
                 let id = ((idx as u64) << 32) | u64::from(seq);
                 self.msgs.push(id, REQUEST_GONE, 0, b"");
+            }
+            for (sid, code) in h2.files_done.drain(..) {
+                self.msgs.push(sid, STREAM_GONE, code, b"");
             }
             for sid in h2.gone_streams.drain(..) {
                 // The entry stays: Dart's end part (kind 8) still has to
@@ -2230,7 +2922,7 @@ impl Core {
             c.stuck = Some(now);
         }
         if c.pending() == 0 && c.live_ws() && !c.ws.as_ref().unwrap().queue.is_empty() {
-            // tungstenite takes the next messages
+            // the next queued messages go in
             return self.service(idx);
         }
         let mut go_on = false;
@@ -2325,6 +3017,7 @@ impl Core {
             tls,
             wbuf,
             wpos,
+            hup,
             ..
         } = c;
         let ws = ws.as_mut().unwrap();
@@ -2336,6 +3029,8 @@ impl Core {
             tls,
             out: wbuf,
             left: WS_READ,
+            hup: *hup,
+            drained: false,
         };
         let mut again = false;
         let fail = loop {
@@ -2351,36 +3046,30 @@ impl Core {
                 ws.paused = true;
                 break None;
             }
-            match ws.ctx.read(&mut io) {
-                Ok(Message::Text(t)) => self.msgs.ws(ws.id, WS_TEXT, 0, t.as_bytes()),
-                Ok(Message::Binary(b)) => self.msgs.ws(ws.id, WS_BINARY, 0, &b),
-                // the close of the peer (or its answer to ours).
-                // tungstenite answers it.
-                Ok(Message::Close(f)) => {
+            match ws.codec.read(&mut io) {
+                Ok(Got::Text) => self.msgs.ws(ws.id, WS_TEXT, 0, ws.codec.msg()),
+                Ok(Got::Binary) => self.msgs.ws(ws.id, WS_BINARY, 0, ws.codec.msg()),
+                // the close of the peer (or its answer to ours), answered
+                // by the codec
+                Ok(Got::Close(code, reason)) => {
                     if ws.code.is_none() {
-                        ws.code = Some(close_parts(f));
+                        ws.code = Some((code, reason));
                     }
                 }
-                // tungstenite answers a ping itself
-                Ok(_) => {}
-                Err(WsError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                // the codec answers a ping itself
+                Ok(Got::Control) => {}
+                Err(Fail::WouldBlock) => {
                     // the share of this turn is used up: more may wait
                     again = io.left == 0
                         || io.tls.as_mut().is_some_and(|t| std::mem::take(&mut t.more));
                     break None;
                 }
-                Err(WsError::Io(e)) if e.kind() == ErrorKind::Interrupted => {}
                 // the close handshake is over
-                Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => break Some(None),
-                Err(WsError::Capacity(_)) => break Some(Some(CloseCode::Size)),
-                Err(WsError::Utf8(_)) => break Some(Some(CloseCode::Invalid)),
-                Err(WsError::Protocol(
-                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                )) => {
-                    return self.kill(idx);
-                }
-                Err(WsError::Protocol(_)) => break Some(Some(CloseCode::Protocol)),
-                Err(_) => return self.kill(idx),
+                Err(Fail::Closed) => break Some(None),
+                Err(Fail::Size) => break Some(Some(CloseCode::Size)),
+                Err(Fail::Utf8) => break Some(Some(CloseCode::Invalid)),
+                Err(Fail::Protocol) => break Some(Some(CloseCode::Protocol)),
+                Err(Fail::Reset | Fail::Io) => return self.kill(idx),
             }
         };
         // any bytes from the client show it is there (see `Ws::ping`)
@@ -2397,13 +3086,7 @@ impl Core {
             Some(Some(code)) => {
                 let ws = c.ws.as_mut().unwrap();
                 ws.code = Some((u16::from(code), Vec::new()));
-                let mut io = WsIo {
-                    sock: &c.sock,
-                    tls: &mut c.tls,
-                    out: &mut c.wbuf,
-                    left: 0,
-                };
-                let _ = ws.ctx.close(&mut io, close_frame(code));
+                ws.codec.close(&mut c.wbuf, Some(u16::from(code)), b"");
                 c.shut = true;
             }
         }
@@ -2458,6 +3141,7 @@ impl Core {
                     let n = u64::from_le_bytes(body[..8].try_into().unwrap());
                     self.body_ack(id, n);
                 }
+                11 => self.file(id, status, kind, lines, body),
                 _ => {}
             }
         }
@@ -2527,10 +3211,8 @@ impl Core {
             return;
         }
         let found = self.conns.get_mut(idx).and_then(|c| {
-            let first = c.slots.front()?.seq;
-            let i = seq.wrapping_sub(first) as usize;
-            let s = c.slots.get(i)?;
-            (s.seq == seq && !s.answered).then_some(i)
+            let i = c.slot(seq)?;
+            (!c.slots[i].answered).then_some(i)
         });
         let Some(i) = found else {
             // the client is gone (or a second answer)
@@ -2656,6 +3338,148 @@ impl Core {
         self.touch(idx);
     }
 
+    /// True when request `id` waits for its answer.
+    fn waits(&self, id: u64) -> bool {
+        let seq = id as u32;
+        let Some(c) = self.conns.get((id >> 32) as usize) else {
+            return false;
+        };
+        if let Some(h2) = &c.h2 {
+            return h2.waits(seq);
+        }
+        c.slot(seq).is_some_and(|i| !c.slots[i].answered)
+    }
+
+    /// A file answer (kind 11): `body` is u64 stream id, u64 start, u64
+    /// length, then the path. See lib.rs.
+    fn file(&mut self, id: u64, status: u16, kind: u16, lines: &[u8], body: &[u8]) {
+        if body.len() < 24 {
+            // a broken record: the request still gets an answer
+            return self.answer(id, 500, 0, b"", b"");
+        }
+        let word = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
+        let (sid, start, len) = (word(0), word(8), word(16));
+        // the kind 0 bits: gzip, its level, `connection: close`
+        let bits = kind & 0xfb00;
+        // the body is a file of `dox_file_open`, now ours in any case
+        let opened = (kind & 0x400 != 0 && body.len() == 32).then(|| {
+            // SAFETY: Dart sends each pointer once, and does not free it
+            unsafe { Box::from_raw(word(24) as *mut Opened) }
+        });
+        if !self.waits(id) {
+            // the client is gone. The answer still goes to `answer`: on
+            // HTTP/2 it frees the slot of a request the client reset.
+            self.answer(id, 0, 0, b"", b"");
+            self.msgs.push(sid, STREAM_GONE, 0, b"");
+            return;
+        }
+        let by_open = opened.is_some();
+        let src = match opened {
+            Some(o) => Some(FileSrc::opened(*o, start, len, sid)),
+            None => FileSrc::open(&body[24..], start, len, sid),
+        };
+        // with gzip: the whole file, as a kind 0 answer (the same bytes as
+        // a buffered body)
+        let zip = kind & 0x100 != 0;
+        let whole = match src {
+            Some(mut f) if zip && len <= ZIP_FILE_MAX => {
+                let mut data = Vec::new();
+                if f.data.v.len() as u64 == len {
+                    data = std::mem::take(&mut f.data.v); // read with the open
+                    Some(data)
+                } else if by_open {
+                    // Dart asks for gzip only when the open read the file:
+                    // the loop must not wait for the disk
+                    None
+                } else {
+                    f.read(&mut data, len as usize).then_some(data)
+                }
+            }
+            Some(f) if !zip => return self.file_parts(id, status, kind, lines, f),
+            _ => None,
+        };
+        let Some(data) = whole else {
+            // not sent yet: 404 with no body, and none of Dart's lines
+            // (they describe the file)
+            let close = kind & 0x200 != 0;
+            let lines: &[u8] = if close { b"connection: close\r\n" } else { b"" };
+            self.answer(id, 404, kind & 0x200, lines, b"");
+            self.msgs.push(sid, STREAM_GONE, FILE_FAILED, b"");
+            return;
+        };
+        self.answer(id, status, bits, lines, &data);
+        self.msgs.push(sid, STREAM_GONE, FILE_SENT, b"");
+    }
+
+    /// A file answer that is read a part at a time (see [FileSrc]).
+    fn file_parts(&mut self, id: u64, status: u16, kind: u16, lines: &[u8], mut src: Box<FileSrc>) {
+        let idx = (id >> 32) as usize;
+        src.idx = idx;
+        src.home = Some(self.files.clone());
+        let seq = id as u32;
+        let sid = src.sid;
+        let len = src.left;
+        let date = &self.date.1;
+        let c = &mut self.conns[idx]; // `waits` found it
+        // the kernel takes only this much that is not on its way to the
+        // client: else a client that does not read costs MBs of kernel
+        // memory (the send buffer grows to 4 MB and more)
+        #[cfg(target_os = "linux")]
+        if !c.low {
+            c.low = true;
+            let _ = socket2::SockRef::from(&c.sock).set_tcp_notsent_lowat(UNSENT);
+        }
+        self.wpool.lend(&mut c.wbuf);
+        if let Some(h2) = c.h2.as_mut() {
+            // only the first answers in line keep what the open read. Else
+            // a few connections that do not read hold [filepool::HELD_MAX]
+            // (250 streams x 64 KiB each), and all files read small.
+            if h2.waiting() >= PRELOADS {
+                src.unload();
+            }
+            if !h2.file(seq, status, lines, src, date, &mut c.wbuf) {
+                self.msgs.push(sid, STREAM_GONE, 0, b"");
+            }
+            self.touch(idx);
+            return;
+        }
+        let i = c.slot(seq).expect("`waits` found it");
+        if i >= PRELOADS {
+            src.unload(); // as for HTTP/2 above
+        }
+        // as for kind 0: the last answer of a closing connection says so
+        let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
+        let s = &mut c.slots[i];
+        s.answered = true;
+        s.close |= last && s.key.is_none();
+        if kind & 0x200 != 0 {
+            s.close = true;
+            c.closing = true;
+        }
+        let mut way = Way::of(s);
+        way.said = kind & 0x200 != 0;
+        // HEAD keeps the length (the length a GET would have), with no body
+        let silent = way.head || no_body(status) || len == 0;
+        let mut out = Vec::new();
+        render_head(
+            &mut out,
+            status,
+            lines,
+            b"",
+            date,
+            way,
+            Len::Exact(len as usize),
+        );
+        if silent {
+            s.done = true;
+            self.msgs.push(sid, STREAM_GONE, FILE_SENT, b"");
+        } else {
+            s.file = Some(src);
+        }
+        c.put(i, &out, 0);
+        self.touch(idx);
+    }
+
     /// An answer that has no request to go to: tell Dart its WebSocket
     /// (kind 1) or stream (kind 6) is over.
     fn answer_gone(&mut self, kind: u16, body: &[u8]) {
@@ -2753,22 +3577,44 @@ impl Core {
         if ws.told || ws.closing.is_some() {
             return;
         }
+        // `addUtf8Text` may give bytes that are not UTF-8: drop them
+        if kind & 0xff == 2 && std::str::from_utf8(body).is_err() {
+            return;
+        }
+        let data = kind & 0xff != 4;
+        let c = &mut self.conns[idx];
+        if data && c.live_ws() && c.pending() < WS_HOLD {
+            let ws = c.ws.as_mut().unwrap();
+            // over the cap: the queue closes it with 1008
+            if ws.queue.is_empty() && body.len() <= ws.cap {
+                // the usual case: straight into the write buffer
+                if !ws.codec.done() {
+                    self.wpool.lend(&mut c.wbuf);
+                    let op = if kind & 0xff == 2 {
+                        Data::Text
+                    } else {
+                        Data::Binary
+                    };
+                    write_frame(&mut c.wbuf, OpCode::Data(op), body);
+                    self.touch(idx);
+                }
+                return;
+            }
+        }
+        let ws = c.ws.as_mut().unwrap();
         let m = match kind & 0xff {
-            2 => match Utf8Bytes::try_from(body.to_vec()) {
-                Ok(text) => Message::Text(text),
-                Err(_) => return, // Dart always sends UTF-8
-            },
-            3 => Message::Binary(Bytes::copy_from_slice(body)),
+            2 => Out::Text(body.to_vec()),
+            3 => Out::Binary(body.to_vec()),
             _ => {
-                let frame = (status != 0).then(|| CloseFrame {
-                    code: CloseCode::from(status),
-                    reason: Utf8Bytes::try_from(body.to_vec())
-                        .unwrap_or_else(|_| Utf8Bytes::from_static("")),
-                });
-                Message::Close(frame)
+                let reason = if std::str::from_utf8(body).is_ok() {
+                    body.to_vec()
+                } else {
+                    Vec::new()
+                };
+                Out::Close((status != 0).then_some(status), reason)
             }
         };
-        if !matches!(m, Message::Close(_)) && ws.bytes + m.len() > ws.cap {
+        if !matches!(m, Out::Close(..)) && ws.bytes + m.len() > ws.cap {
             // the client reads too slowly: close with 1008 and drop the queue
             ws.queue.clear();
             ws.bytes = 0;
@@ -2784,7 +3630,7 @@ impl Core {
             c.ws.as_mut()
                 .unwrap()
                 .queue
-                .push_back(Message::Close(close_frame(CloseCode::Policy)));
+                .push_back(close_out(CloseCode::Policy));
             c.shut = true;
         } else {
             ws.bytes += m.len();
@@ -2841,6 +3687,25 @@ impl Core {
 
     /// Puts the done gzip jobs in their places.
     fn take_zipped(&mut self) {
+        let reads = std::mem::take(&mut *self.files.done.lock().unwrap());
+        for (idx, sid, data) in reads {
+            // match on the stream id: another connection may have the index
+            let Some(c) = self.conns.get_mut(idx) else {
+                continue;
+            };
+            let f = match c.h2.as_mut() {
+                Some(h2) => h2.file_of(sid),
+                None => c
+                    .slots
+                    .iter_mut()
+                    .filter_map(|s| s.file.as_deref_mut())
+                    .find(|f| f.sid == sid),
+            };
+            if let Some(f) = f {
+                f.got(data);
+                self.service(idx);
+            }
+        }
         let done = std::mem::take(&mut *self.zipped.lock().unwrap());
         for (idx, seq, out) in done {
             let Some(c) = self.conns.get_mut(idx) else {
@@ -2876,10 +3741,18 @@ impl Core {
             self.accept_all();
         }
         let mut n = 0;
+        // Requests and messages take turns: when messages were left over,
+        // the next call carries only messages, and the call after it reads
+        // again. Else a load that fills `inb` with new requests in each call
+        // starved the messages (eg. the ends of file answers) for ever, and
+        // their queue and Dart's open Futures grew without a bound. Each
+        // side gets all of `inb` in its turn, so the size of a record does
+        // not matter.
+        let only_msgs = self.msgs_left && !self.msgs.buf.is_empty();
         // each connection gets one turn per call. One queued again in this
         // call (eg. a WebSocket with more frames) waits for the next call,
         // so Dart gets the requests of the others first.
-        let mut turns = self.ready.len();
+        let mut turns = if only_msgs { 0 } else { self.ready.len() };
         while turns > 0
             && let Some(&idx) = self.ready.front()
         {
@@ -2928,6 +3801,23 @@ impl Core {
                 }
                 continue;
             }
+            // only the first step of a handshake signs: the server's first
+            // flight is not sent yet. The turn that brings the client's
+            // Finished (often with the first request) is cheap and is
+            // never held back, else that request waits for the burst.
+            let signs = c.tls.as_ref().is_some_and(|t| t.may_sign());
+            let sent = c.tls.as_ref().map_or(0, |t| t.sent);
+            if signs {
+                if self.handshakes == HANDSHAKES_PER_CALL {
+                    // the next call (see HANDSHAKES_PER_CALL). It stays
+                    // queued, so its timers and the connection count are
+                    // as before.
+                    self.ready.pop_front();
+                    self.ready.push_back(idx);
+                    continue;
+                }
+                self.handshakes += 1;
+            }
             let lent = c.lend(&mut self.scratch);
             // parse writes too (eg. HTTP/2 SETTINGS and WINDOW_UPDATE)
             self.wpool.lend(&mut c.wbuf);
@@ -2937,15 +3827,8 @@ impl Core {
                 self.kill(idx);
                 continue;
             }
-            let res = c.parse(
-                idx,
-                inb,
-                &mut n,
-                &mut self.seq,
-                &self.limits,
-                &self.date.1,
-                self.now,
-            );
+            let (seq, lim, date, now) = (&mut self.seq, &self.limits, &self.date.1, self.now);
+            let res = c.parse(idx, inb, &mut n, seq, lim, date, now);
             c.give_back(&mut self.scratch, lent);
             if let Err(size) = res {
                 // stays in the queue for the next call
@@ -2962,6 +3845,15 @@ impl Core {
                 self.arm_timer(idx); // `Due::Gone`, `Due::Body` or `Due::H2Body`
             }
             self.service(idx);
+            if signs && let Some(t) = self.conns.get_mut(idx).and_then(|c| c.tls.as_mut()) {
+                if t.sent > sent {
+                    t.flights += 1; // see `Tls::may_sign`
+                } else {
+                    // no flight (eg. a partial ClientHello): it signed
+                    // nothing, the slot goes back
+                    self.handshakes -= 1;
+                }
+            }
             if more {
                 self.queue(idx); // TLS read budget used up: the next call reads on
             }
@@ -2982,6 +3874,8 @@ impl Core {
         }
         inb[n..n + take].copy_from_slice(&self.msgs.buf[..take]);
         self.msgs.buf.drain(..take);
+        // only here: after an Err the same turn runs again
+        self.msgs_left = !only_msgs && !self.msgs.buf.is_empty();
         Ok(n + take)
     }
 
@@ -3029,11 +3923,13 @@ impl Core {
 
     /// true when Dart has something to do
     fn has_work(&self) -> bool {
-        !self.ready.is_empty() || self.accept || !self.msgs.buf.is_empty()
+        !self.ready.is_empty() || self.accept || !self.msgs.buf.is_empty() || !self.again.is_empty()
     }
 
     /// One turn for Dart: see `dox_run`.
     fn run(&mut self, out: &[u8], inb: &mut [u8], budget_us: i64) -> Result<usize, usize> {
+        self.handshakes = 0;
+        self.turn += 1;
         self.update_clock();
         self.take_zipped();
         if !out.is_empty() {
@@ -3041,10 +3937,20 @@ impl Core {
         }
         self.run_timers();
         self.wait(Some(Duration::ZERO));
+        // in order
+        for (idx, turn) in std::mem::take(&mut self.again) {
+            if let Some(c) = self.conns.get_mut(idx)
+                && c.again == turn
+            {
+                c.again = 0;
+                self.service(idx);
+            }
+        }
+        self.kill_dead();
         let mut got = self.fill(inb);
         if got == Ok(0) && budget_us > 0 {
             let mut wait = Duration::from_micros(budget_us as u64);
-            if !self.ready.is_empty() {
+            if !self.ready.is_empty() || !self.again.is_empty() {
                 wait = Duration::ZERO; // a connection waits for its next turn
             }
             if let Some(t) = self.next_timer() {
@@ -3654,6 +4560,11 @@ pub mod fuzz {
     /// HPACK: see `h2::hpack::fuzz`.
     pub fn hpack(data: &[u8]) {
         crate::h2::hpack::fuzz(data)
+    }
+
+    /// WebSocket frames: see `wsframe::fuzz`.
+    pub fn ws_frames(data: &[u8]) {
+        crate::wsframe::fuzz(data)
     }
 
     /// The defaults of `NativeHttpServer.bind` in lib/src/server.dart
@@ -4396,6 +5307,19 @@ pub mod fuzz {
         }
     }
 
+    /// a gRPC request (its content type)
+    fn is_grpc(rec: &Rec) -> bool {
+        // the rule of `Req::field`: `application/grpc`, then the end, `+`
+        // or `;`
+        let g = b"application/grpc";
+        rec.headers.iter().any(|(n, v)| {
+            n == b"content-type"
+                && v.len() >= g.len()
+                && v[..g.len()].eq_ignore_ascii_case(g)
+                && matches!(v.get(g.len()), None | Some(b'+' | b';'))
+        })
+    }
+
     /// What one HTTP/2 connection gave Dart and the client.
     #[derive(Debug, PartialEq)]
     struct H2Seen {
@@ -4441,10 +5365,21 @@ pub mod fuzz {
             std::collections::HashSet::new(),
             std::collections::HashSet::new(),
         );
+        let file = fuzz_file();
         let answer_one = |h2: &mut H2, seq: u32, w: &mut Vec<u8>| {
             let size = answer.unwrap();
             let body = vec![b'x'; size];
-            if seq.is_multiple_of(2) {
+            if seq % 3 == 2 {
+                // a file answer: whole, or (every other one) one that is
+                // shorter than its length, so the stream is reset
+                let start = if seq % 6 == 2 {
+                    0
+                } else {
+                    FUZZ_FILE - size / 2
+                };
+                let src = FileSrc::open(file.as_bytes(), start as u64, size as u64, seq.into());
+                h2.file(seq, 200, b"", src.expect("the fuzz file"), date, w);
+            } else if seq.is_multiple_of(2) {
                 h2.answer(seq, 200, b"X-A: 1\r\n", &body, date, w);
             } else if h2.start(seq, 200, b"", u64::from(seq), &body[..size / 3], date, w) {
                 let trailers: &[u8] = if seq % 4 == 3 {
@@ -4485,7 +5420,21 @@ pub mod fuzz {
                         assert!(!value.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n'));
                     }
                     let seq = u64::from_le_bytes(inb[p..p + 8].try_into().unwrap()) as u32;
-                    if rec.flags & 16 != 0 {
+                    let mut rec = rec;
+                    if rec.flags & 16 == 0 && is_grpc(&rec) {
+                        // a gRPC body that came whole (`take_whole`), or
+                        // none: as Dart would see it streamed, so the
+                        // reads do not change the result
+                        rec.flags |= 16;
+                        let body = std::mem::take(&mut rec.body);
+                        if !body.is_empty() {
+                            seen.body.push((seq, crate::BODY_PART, 0, body));
+                        }
+                        seen.body.push((seq, BODY_END, 0, Vec::new()));
+                        open.insert(seq);
+                        ended.insert(seq);
+                    }
+                    if rec.flags & 16 != 0 && !ended.contains(&seq) {
                         open.insert(seq);
                     } else if let (Some(_), Some(h2)) = (answer, c.h2.as_mut()) {
                         answer_one(h2, seq, &mut c.wbuf);
@@ -4531,6 +5480,9 @@ pub mod fuzz {
                     h2.gone.clear();
                     h2.gone_streams.clear();
                     h2.expired_streams.clear();
+                    for (_, code) in h2.files_done.drain(..) {
+                        assert!(code <= FILE_FAILED);
+                    }
                 }
                 c.paused = false;
                 if need == 0 && (seen.recs.len(), c.rpos) == before {
@@ -4702,6 +5654,19 @@ pub mod fuzz {
             step: 64,
         };
         assert_eq!(tls_feed(&mut whole), tls_feed(&mut parts));
+    }
+
+    /// the size of the file of the file answers of [h2_conn]
+    const FUZZ_FILE: usize = 256 * 1024;
+
+    /// The path of a file of [FUZZ_FILE] bytes, made once.
+    fn fuzz_file() -> &'static str {
+        static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("dox-fuzz-{}", std::process::id()));
+            std::fs::write(&path, vec![b'f'; FUZZ_FILE]).unwrap();
+            path.to_str().unwrap().to_owned()
+        })
     }
 
     pub fn h2_conn(data: &[u8]) {

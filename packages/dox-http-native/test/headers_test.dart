@@ -114,7 +114,7 @@ void main() {
       expect(() => h.set('x-id', value), throwsFormatException);
       expect(() => h.add('x-id', <String>['ok', value]), throwsFormatException);
     }
-    for (String name in <String>['a b', 'a:b', 'a\nb', 'é']) {
+    for (String name in <String>['', 'a b', 'a:b', 'a\nb', 'é']) {
       expect(() => h.set(name, 'v'), throwsFormatException);
     }
     h.set('x-id', 'a\tb ~!');
@@ -128,6 +128,46 @@ void main() {
     expect(() => h.set('x-id', <String>['ok', 'a\nb']), throwsFormatException);
     expect(() => h.add('x-id', <String>['ok', 'a\nb']), throwsFormatException);
     expect(h['x-id'], <String>['old']);
+  });
+
+  test('header lines: encoded once, names lower case', () {
+    HeaderLines l = HeaderLines(<String, String>{
+      'X-Id': 'a',
+      'grpc-status': '0',
+    });
+    expect(latin1.decode(l.bytes), 'x-id: a\r\ngrpc-status: 0\r\n');
+    expect(l.hasContentType, isFalse);
+    l = HeaderLines(<String, String>{'Content-Type': 'application/grpc'});
+    expect(l.hasContentType, isTrue);
+    expect(HeaderLines(<String, String>{}).bytes, isEmpty);
+  });
+
+  test('header lines: bad name or value, and names Rust sets', () {
+    for (String value in <String>['a\nb', 'a\rb', 'a\x00b']) {
+      expect(
+        () => HeaderLines(<String, String>{'x-id': value}),
+        throwsFormatException,
+      );
+    }
+    for (String name in <String>['', 'a b', 'a:b', 'a\nb', 'é']) {
+      expect(
+        () => HeaderLines(<String, String>{name: 'v'}),
+        throwsFormatException,
+      );
+    }
+    for (String name in <String>[
+      'content-length',
+      'Transfer-Encoding',
+      'DATE',
+      'connection',
+      'Content-Encoding',
+      'content-range',
+    ]) {
+      expect(
+        () => HeaderLines(<String, String>{name: 'v'}),
+        throwsArgumentError,
+      );
+    }
   });
 }
 

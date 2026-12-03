@@ -209,11 +209,55 @@ jobs:
           H2SPEC: summerwind/h2spec:2.6.0@sha256:5f4a65c30cae8569558ced048b4bfe0dcf01a221e36767ae504ccd8348a7aeb0
         run: docker run --rm --network host "$H2SPEC" -p 8443 -t -k -P /stream --strict
 
+  # The Autobahn test suite (fuzzingclient) against a WebSocket echo
+  # server (tool/autobahn_server.dart). All cases run except 12 and 13
+  # (compression: the server never agrees to permessage-deflate).
+  # tool/autobahn/check.py fails the job on any case that did not pass.
+  autobahn:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: packages/dox-http-native/native
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        with:
+          sdk: stable
+      - name: Build
+        working-directory: packages/dox-http-native/native
+        run: cargo build --release
+      - name: Start the server
+        working-directory: packages/dox-http-native
+        run: |
+          dart pub get
+          dart run tool/autobahn_server.dart 9001 > server.log 2>&1 &
+          for _ in $(seq 60); do
+            grep -q listening server.log && exit 0
+            sleep 1
+          done
+          cat server.log
+          exit 1
+      - name: Autobahn
+        working-directory: packages/dox-http-native
+        env:
+          AUTOBAHN: crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074
+        run: |
+          mkdir -p "$RUNNER_TEMP/ab"
+          cp tool/autobahn/fuzzingclient.json "$RUNNER_TEMP/ab/"
+          docker run --rm --network host -v "$RUNNER_TEMP/ab:/ab" "$AUTOBAHN" \
+            wstest -m fuzzingclient -s /ab/fuzzingclient.json
+          python3 tool/autobahn/check.py "$RUNNER_TEMP/ab/reports/index.json"
+
   # every PR builds the 5 targets of both libraries, so a Windows break
   # shows before a release. A release builds only its own package.
   build:
     if: github.event_name == 'pull_request' || inputs.package
-    needs: [lint, test-native, test-client, h2spec]
+    needs: [lint, test-native, test-client, h2spec, autobahn]
     strategy:
       fail-fast: false
       matrix:

@@ -36,7 +36,7 @@
 //! answer. Kind bit 8 (0x100) on it: Rust gzips the body, on a helper
 //! thread (Dart sets `content-encoding`). Kind bit 9 (0x200): the header
 //! lines hold `connection: close`. Kinds 1 to 5 and 9 are for WebSockets, see
-//! below.
+//! below. Kind 11 is a file answer, see below.
 //!
 //! Streamed body: kind 6 is an HTTP answer whose body comes in parts. Its
 //! body is u64 stream id (Dart picks it), then the first part. Then kind 7
@@ -73,6 +73,23 @@
 //! The header lines of a kind 8 are trailers (HTTP/2 only): they go out in
 //! a last HEADERS frame.
 //!
+//! File answer: kind 11 is an HTTP answer whose body Rust reads from a
+//! file, so no file byte goes through Dart. Its body is u64 stream id
+//! (Dart picks it, from the same counter as kind 6), u64 start, u64
+//! length, then the path (UTF-8). Rust sets `content-length` to the
+//! length. Kind bits 8 (gzip, level in bits 12 to 15) and 9 (`connection:
+//! close`) mean the same as on kind 0. With gzip, Rust reads the whole
+//! file at once and sends it as a kind 0 answer, so the bytes are the same
+//! as for a buffered body (Dart sets gzip only for a small file). Else
+//! Rust reads one part of the file at a time, only when the connection can
+//! take it (see `FileSrc` in run.rs). The end goes to Dart as a
+//! [STREAM_GONE] record of the stream id, with a code in the remote_port
+//! field: 0 the client is gone, [FILE_SENT] all bytes went out (into the
+//! write buffer), [FILE_FAILED] the file could not be opened (the client
+//! got 404 with no body) or it ended before `start + length` (the
+//! connection is cut, HTTP/2: the stream is reset). No [STREAM_SENT]
+//! records come for a file.
+//!
 //! WebSocket: a request that can upgrade (GET, HTTP/1.1, `Connection:
 //! upgrade`, `Upgrade: websocket`, version 13, a key) gets flag bit 1. Dart
 //! runs routing, middleware and the Origin check like for any request.
@@ -81,8 +98,8 @@
 //!   u64 max message size. Its header lines (eg. `sec-websocket-protocol`)
 //!   go on the `101` answer. Rust adds the upgrade headers.
 //!
-//! Then Rust speaks the WebSocket protocol (the sync `tungstenite` crate on
-//! the non-blocking socket): ping and pong, the close handshake, the UTF-8
+//! Then Rust speaks the WebSocket protocol (`wsframe.rs`, on the
+//! non-blocking socket): ping and pong, the close handshake, the UTF-8
 //! check of text and the size limit (a bigger message or frame closes with
 //! 1009). It never agrees to compression (permessage-deflate). Messages to
 //! Dart are records with a kind in flags bits 8 to 15: 1 text, 2 binary, 3
@@ -112,9 +129,11 @@
 //! - HTTP: while 1 MB of answers waits to be written, Rust reads no new
 //!   requests of that connection. See `run.rs` for the other limits.
 mod aead;
+mod filepool;
 mod h2;
 mod run;
 mod tls;
+mod wsframe;
 
 #[cfg(fuzzing)]
 #[doc(hidden)]
@@ -130,7 +149,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// Bump when the FFI functions or the record layout change.
-const ABI_VERSION: i32 = 11;
+const ABI_VERSION: i32 = 12;
 /// Max size of the request line plus headers. Bigger gets 431.
 const MAX_HEAD: usize = 16 * 1024;
 const RES_HEAD: usize = 20;
@@ -148,6 +167,10 @@ const WS_CLOSED: u32 = 3;
 /// Stream messages to Dart (flags bits 8 to 15): bytes sent, client gone
 const STREAM_SENT: u32 = 4;
 const STREAM_GONE: u32 = 5;
+/// The code of a [STREAM_GONE] record of a file answer (kind 11): all
+/// bytes went out, or the file could not be sent. 0: the client is gone.
+const FILE_SENT: u16 = 1;
+const FILE_FAILED: u16 = 2;
 /// The connection of a request that has no answer yet is gone (id: the
 /// request id). Dart completes `response.done`.
 const REQUEST_GONE: u32 = 6;

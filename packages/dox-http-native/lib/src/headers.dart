@@ -26,6 +26,62 @@ void checkBytes(List<int> data) {
   }
 }
 
+/// Header lines that are checked and encoded once, then sent with many
+/// responses ([NativeResponse.addLines], [NativeResponse.trailerLines]).
+///
+/// A response that sets the same headers each time (eg. each gRPC call)
+/// then copies no header map and encodes no line. Names are made lower
+/// case. A `content-type` in the lines replaces the content type of the
+/// response headers.
+final class HeaderLines {
+  /// Throws a [FormatException] for a bad name or value, and an
+  /// [ArgumentError] for a name that Rust sets itself (`content-length`,
+  /// `transfer-encoding`, `date`, `connection`), and for
+  /// `content-encoding` and `content-range` (set them on the headers: the
+  /// gzip check reads them there).
+  factory HeaderLines(Map<String, String> lines) {
+    BytesBuilder out = BytesBuilder(copy: false);
+    String? type;
+    lines.forEach((String name, String value) {
+      name = NativeHeaders._checkName(name.toLowerCase());
+      if (_rustOwned.contains(name)) {
+        throw ArgumentError.value(name, 'lines', 'is set by the server');
+      }
+      if (_bodyOwned.contains(name)) {
+        // the gzip check of the server reads these from the headers
+        throw ArgumentError.value(name, 'lines', 'must be set on headers');
+      }
+      checkHeaderValue(value);
+      if (name == HttpHeaders.contentTypeHeader) type = value;
+      out.add(<int>[...name.codeUnits, 58, 32, ...value.codeUnits, 13, 10]);
+    });
+    return HeaderLines._(out.takeBytes(), type);
+  }
+
+  HeaderLines._(this.bytes, this.contentType);
+
+  static const Set<String> _bodyOwned = <String>{
+    HttpHeaders.contentEncodingHeader,
+    HttpHeaders.contentRangeHeader,
+  };
+
+  static const Set<String> _rustOwned = <String>{
+    HttpHeaders.contentLengthHeader,
+    HttpHeaders.transferEncodingHeader,
+    HttpHeaders.dateHeader,
+    HttpHeaders.connectionHeader,
+  };
+
+  /// the lines as they go to Rust: `name: value\r\n` each
+  final Uint8List bytes;
+
+  /// the `content-type` of the lines, or null
+  final String? contentType;
+
+  /// true when the lines set `content-type`
+  bool get hasContentType => contentType != null;
+}
+
 /// [HttpHeaders] for the native server.
 ///
 /// Request headers are read from the raw bytes from Rust, one name at a
@@ -237,18 +293,28 @@ class NativeHeaders implements HttpHeaders {
 
   /// a name must be a token, like dart:io. Rust reads the record up to `:`.
   static String _checkName(String name) {
+    if (name.isEmpty) {
+      throw FormatException('Invalid HTTP header field name', name, 0);
+    }
     for (int i = 0; i < name.length; i++) {
       int c = name.codeUnitAt(i);
-      if (c <= 32 || c >= 127 || _separators.contains(c)) {
+      if (c <= 32 || c >= 127 || _isSeparator(c)) {
         throw FormatException('Invalid HTTP header field name', name, i);
       }
     }
     return name;
   }
 
-  static const Set<int> _separators = <int>{
-    34, 40, 41, 44, 47, 58, 59, 60, 61, 62, 63, 64, 91, 92, 93, 123, 125, //
-  };
+  /// `"(),/:;<=>?@[\]{}`. A switch, not a Set: this runs for each letter
+  /// of each header name that is set.
+  static bool _isSeparator(int c) {
+    switch (c) {
+      case 34 || 40 || 41 || 44 || 47 || 58 || 59 || 60 || 61 || 62 || 63:
+      case 64 || 91 || 92 || 93 || 123 || 125:
+        return true;
+    }
+    return false;
+  }
 
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {
