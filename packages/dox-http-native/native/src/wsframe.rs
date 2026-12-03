@@ -267,7 +267,10 @@ impl Codec {
         }
         // grow only when full, at most to double: the buffer is never more
         // than twice the bytes that came, whatever length a header claims
-        if self.len == self.buf.len() && self.buf.len() < need.max(READ_BUF) {
+        // (a buffer under READ_BUF, eg. made from the bytes after the
+        // upgrade, grows at once: else each read gets only that many)
+        let full = self.len == self.buf.len() || self.buf.len() < READ_BUF;
+        if full && self.buf.len() < need.max(READ_BUF) {
             let n = need.max(READ_BUF).min((2 * self.buf.len()).max(READ_BUF));
             self.buf.resize(n, 0);
         }
@@ -375,13 +378,16 @@ pub(crate) fn fuzz(data: &[u8]) {
     const MAX: usize = 1024;
     let mut c = Codec::new(&[], MAX);
     let mut io = Feed(rest, usize::from(step).max(1), Vec::new());
+    // `msg` only after a message: after a control frame it is stale
     while let Ok(got) = c.read(&mut io) {
         match got {
-            Got::Text => assert!(std::str::from_utf8(c.msg()).is_ok()),
+            Got::Text => {
+                assert!(c.msg().len() <= MAX);
+                assert!(std::str::from_utf8(c.msg()).is_ok());
+            }
             Got::Binary => assert!(c.msg().len() <= MAX),
             _ => {}
         }
-        assert!(c.msg().len() <= MAX);
     }
 }
 
@@ -508,6 +514,22 @@ mod tests {
         ping.truncate(4 + 4);
         let mut c = Codec::new(&ping, 1024);
         assert_eq!(c.read(&mut pipe(Vec::new(), 1)), Err(Fail::Protocol));
+    }
+
+    /// A frame that came with the upgrade request: the buffer still grows to
+    /// READ_BUF, so later frames do not take one read each.
+    #[test]
+    fn a_small_first_buffer_grows() {
+        let first = client(2, true, b"x");
+        let mut c = Codec::new(&first, 1024);
+        let mut rest = Vec::new();
+        for _ in 0..1000 {
+            rest.extend(client(2, true, b"x"));
+        }
+        let mut p = pipe(rest, 1 << 20);
+        assert_eq!(c.read(&mut p), Ok(Got::Binary));
+        assert_eq!(c.read(&mut p), Ok(Got::Binary));
+        assert!(c.buf.len() >= READ_BUF);
     }
 
     /// A big message in parts, then another in parts with a ping between
