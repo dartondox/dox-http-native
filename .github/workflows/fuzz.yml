@@ -37,6 +37,7 @@ jobs:
           - { crate: packages/dox-http-native/native, target: hpack }
           - { crate: packages/dox-http-native/native, target: h2_conn }
           - { crate: packages/dox-http-native/native, target: tls_handshake }
+          - { crate: packages/dox-http-native/native, target: ws_frames }
           - { crate: packages/dox-http-client/native, target: client_response }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

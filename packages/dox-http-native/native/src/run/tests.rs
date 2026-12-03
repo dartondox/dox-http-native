@@ -1,8 +1,10 @@
 //! Tests of the server loop. They drive a `Core` the way Dart does: call
 //! `run`, read the records, write answers. A small test app answers.
 use super::*;
+use bytes::Bytes;
 use std::net::{Ipv4Addr, TcpStream as StdStream};
-use tungstenite::WebSocket;
+use tungstenite::protocol::CloseFrame;
+use tungstenite::{Error as WsError, Message, Utf8Bytes, WebSocket};
 
 /// The default idle timeout of Dart's `bind`.
 const IDLE: Duration = Duration::from_secs(30);

@@ -98,8 +98,8 @@
 //!   u64 max message size. Its header lines (eg. `sec-websocket-protocol`)
 //!   go on the `101` answer. Rust adds the upgrade headers.
 //!
-//! Then Rust speaks the WebSocket protocol (the sync `tungstenite` crate on
-//! the non-blocking socket): ping and pong, the close handshake, the UTF-8
+//! Then Rust speaks the WebSocket protocol (`wsframe.rs`, on the
+//! non-blocking socket): ping and pong, the close handshake, the UTF-8
 //! check of text and the size limit (a bigger message or frame closes with
 //! 1009). It never agrees to compression (permessage-deflate). Messages to
 //! Dart are records with a kind in flags bits 8 to 15: 1 text, 2 binary, 3
@@ -133,6 +133,7 @@ mod filepool;
 mod h2;
 mod run;
 mod tls;
+mod wsframe;
 
 #[cfg(fuzzing)]
 #[doc(hidden)]
