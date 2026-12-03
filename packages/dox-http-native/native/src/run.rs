@@ -3577,13 +3577,17 @@ impl Core {
         if ws.told || ws.closing.is_some() {
             return;
         }
+        // `addUtf8Text` may give bytes that are not UTF-8: drop them
+        if kind & 0xff == 2 && std::str::from_utf8(body).is_err() {
+            return;
+        }
         let data = kind & 0xff != 4;
         let c = &mut self.conns[idx];
         if data && c.live_ws() && c.pending() < WS_HOLD {
             let ws = c.ws.as_mut().unwrap();
-            if ws.queue.is_empty() {
-                // the usual case: straight into the write buffer. Dart
-                // always sends UTF-8.
+            // over the cap: the queue closes it with 1008
+            if ws.queue.is_empty() && body.len() <= ws.cap {
+                // the usual case: straight into the write buffer
                 if !ws.codec.done() {
                     self.wpool.lend(&mut c.wbuf);
                     let op = if kind & 0xff == 2 {

@@ -132,6 +132,9 @@ impl Codec {
         if n > self.max as u64 {
             return Err(Fail::Size);
         }
+        if matches!(head.opcode, OpCode::Control(_)) && n > 125 {
+            return Err(Fail::Protocol); // before its bytes come
+        }
         let n = n as usize;
         if have < hl + n {
             return Ok(Err(hl + n));
@@ -253,8 +256,10 @@ impl Codec {
             self.len -= self.pos;
             self.pos = 0;
         }
-        if self.buf.len() < need.max(READ_BUF) {
-            let n = need.max(READ_BUF).max(2 * self.buf.len());
+        // grow only when full, at most to double: the buffer is never more
+        // than twice the bytes that came, whatever length a header claims
+        if self.len == self.buf.len() && self.buf.len() < need.max(READ_BUF) {
+            let n = need.max(READ_BUF).min((2 * self.buf.len()).max(READ_BUF));
             self.buf.resize(n, 0);
         }
         loop {
@@ -479,6 +484,21 @@ mod tests {
             c.read(&mut p),
             Ok(Got::Close(1002, b"Protocol violation".to_vec()))
         );
+    }
+
+    #[test]
+    fn a_big_length_grows_the_buffer_only_with_bytes() {
+        // a header that claims 1 MiB, then 10 bytes
+        let mut input = client(2, true, &vec![0; 1 << 20]);
+        input.truncate(14 + 10);
+        let mut c = Codec::new(&[], 1 << 20);
+        assert_eq!(c.read(&mut pipe(input, 1 << 20)), Err(Fail::WouldBlock));
+        assert!(c.buf.len() <= 2 * READ_BUF);
+        // a control frame over 125 bytes fails on its header
+        let mut ping = client(9, true, &[0; 200]);
+        ping.truncate(4 + 4);
+        let mut c = Codec::new(&ping, 1024);
+        assert_eq!(c.read(&mut pipe(Vec::new(), 1)), Err(Fail::Protocol));
     }
 
     #[test]

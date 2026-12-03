@@ -137,7 +137,8 @@ fn file_answer(r: &Rec, t: &str, out: &mut Vec<u8>) {
 /// The test app. `/ws`, `/bye`, `/flood`, `/big` and `/wide` accept a
 /// WebSocket (ws id = request id, max message 8 bytes, `/big` and `/wide`
 /// 16 MiB). `/bye` then
-/// closes with 4000, `/flood` sends 2 MB at once, `/big` 8 MiB. Messages
+/// closes with 4000, `/flood` sends 2 MB at once, `/huge` one 2 MB
+/// message, `/badtext` a text that is not UTF-8 then "ok", `/big` 8 MiB. Messages
 /// are echoed. `/stream` sends "ab", "cde" as a streamed body. `/exact`,
 /// `/liar` and `/short` do the same with `content-length` 5, 3 and 9,
 /// `/trailers` with trailers on the end.
@@ -146,7 +147,9 @@ fn file_answer(r: &Rec, t: &str, out: &mut Vec<u8>) {
 fn app(r: &Rec, out: &mut Vec<u8>) {
     match r.kind() {
         0 => match r.target.as_str() {
-            t @ ("/ws" | "/bye" | "/flood" | "/big" | "/wide") if r.flags & 2 != 0 => {
+            t @ ("/ws" | "/bye" | "/flood" | "/huge" | "/badtext" | "/big" | "/wide")
+                if r.flags & 2 != 0 =>
+            {
                 let max: u64 = if t == "/big" || t == "/wide" {
                     16 << 20
                 } else {
@@ -166,6 +169,11 @@ fn app(r: &Rec, out: &mut Vec<u8>) {
                         for _ in 0..20 {
                             ans(out, r.id, 0, 3, b"", &[0u8; 100_000]);
                         }
+                    }
+                    "/huge" => ans(out, r.id, 0, 3, b"", &[0u8; 2_000_000]),
+                    "/badtext" => {
+                        ans(out, r.id, 0, 2, b"", &[0xff]);
+                        ans(out, r.id, 0, 2, b"", b"ok");
                     }
                     "/big" => ans(out, r.id, 0, 3, b"", &vec![0u8; 8 << 20]),
                     _ => {}
@@ -687,6 +695,27 @@ fn websocket_queue_over_the_cap_closes_with_1008() {
     };
     assert_eq!(frame.code, CloseCode::Policy);
     assert_eq!(wait_for(&log, |r| r.kind() == WS_CLOSED).code, 1008);
+}
+
+/// One message over the cap (1 MiB here) also closes with 1008, also when
+/// nothing waits before it.
+#[test]
+fn websocket_one_message_over_the_cap_closes_with_1008() {
+    let (port, log) = serve(limits());
+    let mut ws = ws_client(port, "/huge");
+    let Ok(Message::Close(Some(frame))) = ws.read() else {
+        panic!("no close frame")
+    };
+    assert_eq!(frame.code, CloseCode::Policy);
+    assert_eq!(wait_for(&log, |r| r.kind() == WS_CLOSED).code, 1008);
+}
+
+/// `addUtf8Text` with bytes that are not UTF-8: Rust drops that message.
+#[test]
+fn websocket_text_from_dart_that_is_not_utf8_is_dropped() {
+    let (port, _log) = serve(limits());
+    let mut ws = ws_client(port, "/badtext");
+    assert_eq!(ws.read().unwrap(), Message::text("ok"));
 }
 
 /// Upgrades a client (on its own thread) on a core that the test drives.
