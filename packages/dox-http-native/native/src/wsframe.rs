@@ -8,8 +8,12 @@ use std::io::{Cursor, ErrorKind, Read, Write};
 use tungstenite::protocol::frame::FrameHeader;
 use tungstenite::protocol::frame::coding::{CloseCode, Control, Data, OpCode};
 
-/// The read buffer starts this big (and goes back to it when empty)
+/// The read buffer starts this big (and goes back to it when empty).
+/// Fuzz: small, so short inputs reach the grow and free paths.
+#[cfg(not(fuzzing))]
 pub(crate) const READ_BUF: usize = 4 * 1024;
+#[cfg(fuzzing)]
+pub(crate) const READ_BUF: usize = 64;
 
 /// What a read got.
 #[derive(Debug, PartialEq)]
@@ -98,8 +102,13 @@ impl Codec {
         if self.peer_closed {
             return Err(Fail::Closed);
         }
-        if self.in_frag && self.frag.capacity() > 4 * READ_BUF {
-            self.frag = Vec::new(); // the last big message is used: do not keep it
+        // the last message is used. A big one in parts: do not keep it (but
+        // never the parts of a message that is still coming)
+        if std::mem::take(&mut self.in_frag)
+            && self.frag_text.is_none()
+            && self.frag.capacity() > 4 * READ_BUF
+        {
+            self.frag = Vec::new();
         }
         loop {
             // need: bytes the next frame needs at least, None: a whole frame
@@ -499,6 +508,28 @@ mod tests {
         ping.truncate(4 + 4);
         let mut c = Codec::new(&ping, 1024);
         assert_eq!(c.read(&mut pipe(Vec::new(), 1)), Err(Fail::Protocol));
+    }
+
+    /// A big message in parts, then another in parts with a ping between
+    /// its parts: the parts that came stay (the free of the first one's
+    /// buffer must not drop them).
+    #[test]
+    fn parts_stay_after_a_big_message_in_parts() {
+        for op in [1u8, 2] {
+            let big = vec![b'a'; 20_000];
+            let mut input = client(op, false, b"a");
+            input.extend(client(0, true, &big));
+            input.extend(client(op, false, &big));
+            input.extend(client(9, true, b"p"));
+            input.extend(client(0, true, b"x"));
+            let mut c = Codec::new(&[], 1 << 20);
+            let mut p = pipe(input, 1 << 20);
+            assert!(matches!(c.read(&mut p), Ok(Got::Text | Got::Binary)));
+            assert_eq!(c.msg().len(), 20_001);
+            assert_eq!(c.read(&mut p), Ok(Got::Control));
+            assert!(matches!(c.read(&mut p), Ok(Got::Text | Got::Binary)));
+            assert_eq!(c.msg().len(), 20_001, "opcode {op}");
+        }
     }
 
     #[test]
