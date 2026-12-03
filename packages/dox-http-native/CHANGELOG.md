@@ -8,6 +8,7 @@
 - With `streamBodies`, the limits do not change. `maxBodySize` and `maxMultipartSize` also apply to a streamed body. A `Content-Length` over the limit gets 413, as before. A streamed body that goes over its limit gets 413, and a body with no bytes for `bodyTimeout` gets 408. If the handler answered already, the connection closes (HTTP/2: the stream resets). In all of these cases, the request stream ends with an `HttpException`. While Rust waits for Dart to read, `bodyTimeout` does not count.
 - Fixed: a body that is over its limit is no longer kept in memory until its end. Rust now drops all of its bytes, then sends 413. This applies with and without `streamBodies`.
 - gRPC on HTTP/2 streams its body as before, with and without `streamBodies`.
+- With `streamBodies`, on HTTP/1.1, a request with `Expect: 100-continue` and a streamed body gets `100 Continue` only when the handler starts to read the body. A handler that answers first (for example a 404) never makes the client upload the body.
 - ABI: the new FFI function `dox_stream_bodies` sets the flag after `dox_bind`. The record layout did not change. Increase the ABI version at release.
 
 ## 3.2.9

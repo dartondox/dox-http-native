@@ -693,6 +693,9 @@ struct BodyRead {
     owed: usize,
     /// BODY_END went to Dart: the rest of the body is dropped
     told: bool,
+    /// the client waits for `100 Continue` and the body streams: it goes
+    /// out when Dart first reads the body (its first BODY_ACK)
+    cont: bool,
 }
 
 impl BodyRead {
@@ -1501,6 +1504,25 @@ impl Conn {
         !self.slots.is_empty() || self.h2.as_ref().is_some_and(|h| h.open() > 0)
     }
 
+    /// true when the answer of slot `i` is the last one of a closing
+    /// connection. A body that is still read belongs to a next request
+    /// (more may follow), but a streamed body belongs to the last slot.
+    fn last_answer(&self, i: usize) -> bool {
+        self.closing
+            && i + 1 == self.slots.len()
+            && self.body.as_ref().is_none_or(|b| b.id.is_some())
+    }
+
+    /// true when a streamed body is open and has window room. It reads on
+    /// even when the answers are over [MAX_PENDING]: a handler may write
+    /// first, and the client reads only after its upload. The window keeps
+    /// the memory bounded, and no next request is parsed (`can_parse`).
+    fn reads_body(&self) -> bool {
+        self.body
+            .as_ref()
+            .is_some_and(|b| b.id.is_some() && !b.full())
+    }
+
     /// true when it may read and parse more requests now
     fn can_parse(&self) -> bool {
         self.slots.len() < MAX_INFLIGHT
@@ -2022,7 +2044,11 @@ impl Conn {
                 Step::Body(used, body, go_on) => {
                     self.rpos += used;
                     self.body = Some(body);
-                    if go_on && self.slots.is_empty() {
+                    if go_on && self.body.as_ref().is_some_and(|b| b.big) {
+                        // a streamed body: the go waits until Dart reads
+                        // it, so a 404 never makes the client upload it
+                        self.body.as_mut().unwrap().cont = true;
+                    } else if go_on && self.slots.is_empty() {
                         // ponytail: only when no earlier answer is due, so
                         // it never goes in the middle of one. Else the
                         // client sends the body after its own wait.
@@ -2140,6 +2166,7 @@ impl Conn {
         {
             let b = self.body.as_mut().unwrap();
             b.told = true;
+            b.cont = false; // answered: the go never comes
             b.data = Vec::new();
             b.owed = 0;
             msgs.push(id, BODY_END, 2, b"");
@@ -2364,6 +2391,7 @@ fn parse_one(
         id: None,
         owed: 0,
         told: false,
+        cont: false,
     };
     let more = data.len() < head + clen || chunked;
     Step::Body(head, Box::new(body), expect && more)
@@ -3059,9 +3087,12 @@ impl Core {
                 let id = ((idx as u64) << 32) | u64::from(seq);
                 self.msgs.push(id, kind, code, &data);
             }
-            for seq in h2.gone.drain(..) {
-                let id = ((idx as u64) << 32) | u64::from(seq);
-                self.msgs.push(id, REQUEST_GONE, 0, b"");
+            // REQUEST_GONE of a held request waits for its record too
+            if h2.held.is_none() {
+                for seq in h2.gone.drain(..) {
+                    let id = ((idx as u64) << 32) | u64::from(seq);
+                    self.msgs.push(id, REQUEST_GONE, 0, b"");
+                }
             }
             for (sid, code) in h2.files_done.drain(..) {
                 self.msgs.push(sid, STREAM_GONE, code, b"");
@@ -3124,7 +3155,12 @@ impl Core {
         let mut go_on = false;
         // a closing connection still reads the body of its last request
         let reads = !c.closing || c.body.is_some();
-        if c.paused && c.can_parse() && reads && c.linger.is_none() && !c.live_ws() {
+        if c.paused
+            && (c.can_parse() || c.reads_body())
+            && reads
+            && c.linger.is_none()
+            && !c.live_ws()
+        {
             c.paused = false;
             go_on = true;
         }
@@ -3419,7 +3455,7 @@ impl Core {
         };
         let c = &mut self.conns[idx];
         // the last answer of a closing connection (eg. a shutdown) says so
-        let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
+        let last = c.last_answer(i);
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
@@ -3646,7 +3682,7 @@ impl Core {
             src.unload(); // as for HTTP/2 above
         }
         // as for kind 0: the last answer of a closing connection says so
-        let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
+        let last = c.last_answer(i);
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
@@ -3709,6 +3745,10 @@ impl Core {
         let Some(b) = c.body.as_mut().filter(|b| b.id == Some(id)) else {
             return;
         };
+        let go = std::mem::take(&mut b.cont) && !b.told;
+        if go {
+            b.last = self.now; // the body timeout starts now
+        }
         let full = b.full();
         b.owed -= usize::try_from(n).unwrap_or(usize::MAX).min(b.owed);
         if full && !b.full() {
@@ -3717,6 +3757,14 @@ impl Core {
             b.last = self.now;
             self.touch(idx);
             self.arm_timer(idx);
+        }
+        // Dart reads the body: the go for the client. Only when its
+        // request is the only one in line and not answered, so it never
+        // goes in the middle of an answer.
+        let c = &mut self.conns[idx];
+        if go && c.slots.len() == 1 && !c.slots[0].answered {
+            c.wbuf.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+            self.touch(idx);
         }
     }
 
@@ -4193,10 +4241,12 @@ impl Conn {
         if let Some(t) = self.ws.as_ref().and_then(|w| w.closing) {
             return Some((t + CLOSE_WAIT, Due::Ws));
         }
-        // no body timeout while Rust waits for Dart's acks
+        // no body timeout while Rust waits for Dart's acks, or for Dart to
+        // read the body (the client waits for `100 Continue`)
         if let Some(b) = &self.body
             && !b.whole
             && !b.full()
+            && !b.cont
         {
             return Some((b.last + limits.timeout, Due::Body));
         }

@@ -322,13 +322,21 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   /// `onData` ran). A paused listener gets no part, so none is acked.
   late final StreamController<Uint8List> _parts = StreamController<Uint8List>(
     sync: true,
-    onListen: _drainSoon,
+    onListen: _listened,
     onResume: _drainSoon,
     onCancel: _dropAll,
   );
   bool _ended = false;
   bool _cancelled = false;
   bool _drainQueued = false;
+
+  /// The listener came: tell Rust (an ack of 0 bytes), so it sends the
+  /// `100 Continue` of an `Expect` request. Not before: an answer with no
+  /// read (eg. a 404) then never makes the client upload the body.
+  void _listened() {
+    server.sendBodyAck(id, 0);
+    _drainSoon();
+  }
 
   /// For the server: a part of the body came (BODY_PART).
   void bodyPart(Uint8List part) {
@@ -397,7 +405,7 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
       }
     } finally {
       // also when the listener throws: the client must not stall
-      server.sendBodyAck(id, taken);
+      if (taken > 0) server.sendBodyAck(id, taken);
       if (_ended && _waiting.isEmpty) parts.close();
     }
   }

@@ -232,7 +232,17 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       http2ResetBurst ?? 0,
       http2ResetRate,
     );
-    if (handle > 0 && streamBodies) doxStreamBodies(handle, true);
+    if (handle > 0 && streamBodies) {
+      try {
+        doxStreamBodies(handle, true);
+      } catch (_) {
+        // an old native library has no `dox_stream_bodies`: free the
+        // socket and the port, then fail as before
+        doxUnbind(handle);
+        receive.close();
+        rethrow;
+      }
+    }
     if (handle <= 0) {
       receive.close();
       int code = handle <= -1000 ? -(handle + 1000) : 0;
@@ -1097,9 +1107,10 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   }
 
   /// Tells Rust the app consumed [bytes] of the streamed body of request
-  /// [id] (kind 10). The client may then send that many bytes more.
+  /// [id] (kind 10). The client may then send that many bytes more. 0 bytes
+  /// only tell Rust that the app reads the body.
   void sendBodyAck(int id, int bytes) {
-    if (_handle == 0 || bytes <= 0) return;
+    if (_handle == 0 || bytes < 0) return;
     int start = _startRecord(id, 0, 10);
     _ensure(8);
     _outData.setUint64(_len, bytes, Endian.little);

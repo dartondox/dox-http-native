@@ -1090,6 +1090,60 @@ void main() {
     });
   }
 
+  test(
+    'streamBodies: 100 Continue waits until the app reads the body',
+    () async {
+      NativeHttpServer big = await NativeHttpServer.bind(
+        0,
+        maxBodySize: 8 << 20,
+        streamBodies: true,
+      );
+      big.listen(handle);
+      int size = 3 << 20;
+      // asks with `Expect`, waits for the first bytes of the answer
+      Future<String> first(String path) async {
+        Socket s = await Socket.connect('127.0.0.1', big.port);
+        s.add(
+          utf8.encode(
+            'POST $path HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n'
+            'Content-Length: $size\r\nConnection: close\r\n\r\n',
+          ),
+        );
+        Completer<String> head = Completer<String>();
+        StringBuffer got = StringBuffer();
+        bool sent = false;
+        s.listen(
+          (List<int> d) {
+            got.write(latin1.decode(d));
+            if (!sent && got.toString().contains('100 Continue')) {
+              sent = true;
+              s.add(Uint8List(size)); // the client uploads after the go
+            }
+            if (got.toString().contains('\r\n\r\n') &&
+                !got.toString().startsWith('HTTP/1.1 100') &&
+                !head.isCompleted) {
+              head.complete(got.toString());
+            }
+          },
+          onDone: () => head.isCompleted ? null : head.complete(got.toString()),
+        );
+        String text = await head.future.timeout(const Duration(seconds: 10));
+        s.destroy();
+        return text;
+      }
+
+      // the app reads the body: the go, the upload, then the answer
+      String ok = await first('/streamed');
+      expect(ok, contains('100 Continue'));
+      expect(ok, contains('200 OK'));
+      // no route: the answer comes, and no go before it
+      String no = await first('/nowhere');
+      expect(no, startsWith('HTTP/1.1 404'));
+      expect(no, isNot(contains('100 Continue')));
+      await big.close();
+    },
+  );
+
   test('multipart limit, 413 and idle body timeout', () async {
     NativeHttpServer small = await NativeHttpServer.bind(
       0,
