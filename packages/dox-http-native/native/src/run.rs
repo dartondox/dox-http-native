@@ -69,13 +69,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use slab::Slab;
-use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, WebSocketContext};
-use tungstenite::{Error as WsError, Message, Utf8Bytes};
+use tungstenite::protocol::frame::coding::{CloseCode, Control, Data, OpCode};
+
+use crate::wsframe::{Codec, Fail, Got, write_frame};
 
 use crate::filepool;
 use crate::h2::{H2, PREFACE};
@@ -104,18 +103,12 @@ const LINGER_MAX: usize = 1 << 20;
 const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Wait before the next accept after an error (eg. too many open files).
 const ACCEPT_RETRY: Duration = Duration::from_millis(10);
-/// Bytes not written yet before Rust gives tungstenite the next message.
+/// Bytes not written yet before the next queued message goes in.
 const WS_HOLD: usize = 64 * 1024;
 /// Most bytes one `ws_read` call takes from a socket. Then the socket
 /// waits for the next turn, so a client that sends many small frames (eg.
 /// pings) can not hold the isolate.
 const WS_READ: usize = 256 * 1024;
-/// The read buffer of one WebSocket (tungstenite `read_buffer_size`): its
-/// most bytes per read. Small on purpose: tungstenite fills the free part
-/// with zeros before each read, and each open socket keeps it. With 16 KiB
-/// that was 6% of the CPU of a small echo and 64 MiB for 4096 sockets. A
-/// big message only needs more reads; it still comes whole.
-const WS_READ_BUF: usize = 4 * 1024;
 /// Over this many bytes not written yet (eg. pongs to a client that does
 /// not read), Rust stops reading the frames of that WebSocket. It reads on
 /// once less than [WS_HOLD] waits.
@@ -810,11 +803,11 @@ enum Chunk {
 
 /// A WebSocket of a connection.
 struct Ws {
-    ctx: WebSocketContext,
+    codec: Codec,
     id: u64,
     max: usize,
-    /// messages from Dart that tungstenite does not have yet
-    queue: VecDeque<Message>,
+    /// messages from Dart that wait for room in the write buffer
+    queue: VecDeque<Out>,
     bytes: usize,
     cap: usize,
     /// the 101 answer is written: frames flow
@@ -1271,7 +1264,7 @@ impl Drop for Msgs {
     }
 }
 
-/// Reads from the socket, writes to the write buffer: tungstenite never
+/// Reads from the socket, writes to the write buffer: the codec never
 /// waits on a write, Rust writes the buffer itself.
 struct WsIo<'a> {
     sock: &'a TcpStream,
@@ -1324,24 +1317,32 @@ impl Write for WsIo<'_> {
     }
 }
 
-/// (code, reason) of a close frame. No frame is 1005 (no status), like dart:io.
-fn close_parts(frame: Option<CloseFrame>) -> (u16, Vec<u8>) {
-    frame.map_or((1005, Vec::new()), |f| {
-        (u16::from(f.code), f.reason.as_bytes().to_vec())
-    })
+/// A message from Dart that waits for room in the write buffer.
+enum Out {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Ping,
+    /// no code: an empty close frame
+    Close(Option<u16>, Vec<u8>),
 }
 
-fn close_frame(code: CloseCode) -> Option<CloseFrame> {
-    Some(CloseFrame {
-        code,
-        reason: Utf8Bytes::from_static(""),
-    })
+impl Out {
+    fn len(&self) -> usize {
+        match self {
+            Out::Text(b) | Out::Binary(b) | Out::Close(_, b) => b.len(),
+            Out::Ping => 0,
+        }
+    }
+}
+
+fn close_out(code: CloseCode) -> Out {
+    Out::Close(Some(u16::from(code)), Vec::new())
 }
 
 impl Ws {
     fn new(id: u64, max: usize, now: Instant) -> Self {
         Ws {
-            ctx: WebSocketContext::new(Role::Server, None),
+            codec: Codec::new(&[], max),
             id,
             max,
             queue: VecDeque::new(),
@@ -1361,7 +1362,7 @@ impl Ws {
     /// Queues Dart's close with `code` (eg. 1001 on a shutdown).
     fn close(&mut self, code: CloseCode) {
         if self.closing.is_none() && !self.told {
-            self.queue.push_back(Message::Close(close_frame(code)));
+            self.queue.push_back(close_out(code));
         }
     }
 }
@@ -2596,7 +2597,7 @@ impl Core {
                     Due::Ping => {
                         let ws = c.ws.as_mut().unwrap();
                         ws.pinged = Some(now);
-                        ws.queue.push_front(Message::Ping(Bytes::new()));
+                        ws.queue.push_front(Out::Ping);
                         self.service(idx);
                     }
                     Due::Pong => {
@@ -2765,16 +2766,10 @@ impl Core {
         if c.switch {
             c.switch = false;
             let ws = c.ws.as_mut().expect("accepted");
-            let part = c.rbuf[c.rpos..c.rlen].to_vec();
+            ws.codec = Codec::new(&c.rbuf[c.rpos..c.rlen], ws.max);
             c.rpos = 0;
             c.rlen = 0;
             c.rbuf = Vec::new();
-            let config = WebSocketConfig::default()
-                .max_message_size(Some(ws.max))
-                .max_frame_size(Some(ws.max))
-                .read_buffer_size(WS_READ_BUF)
-                .write_buffer_size(0);
-            ws.ctx = WebSocketContext::from_partially_read(part, Role::Server, Some(config));
             ws.live = true;
             ws.heard = now;
             if draining {
@@ -2790,36 +2785,27 @@ impl Core {
         let c = &mut self.conns[idx];
         let mut close_started = false;
         if c.live_ws() {
-            let Conn {
-                ws,
-                sock,
-                tls,
-                wbuf,
-                wpos,
-                ..
-            } = c;
+            let Conn { ws, wbuf, wpos, .. } = c;
             let ws = ws.as_mut().unwrap();
             while wbuf.len() - *wpos < WS_HOLD
                 && ws.closing.is_none()
                 && let Some(m) = ws.queue.pop_front()
             {
                 ws.bytes = ws.bytes.saturating_sub(m.len());
-                let mut io = WsIo {
-                    sock,
-                    tls: &mut *tls,
-                    out: &mut *wbuf,
-                    left: 0,
-                    hup: false,
-                    drained: false,
-                };
-                if let Message::Close(frame) = m {
-                    let _ = ws.ctx.close(&mut io, frame);
-                    ws.closing = Some(now);
-                    ws.queue.clear();
-                    ws.bytes = 0;
-                    close_started = true;
-                } else {
-                    let _ = ws.ctx.write(&mut io, m);
+                if ws.codec.done() && !matches!(m, Out::Close(..)) {
+                    continue; // the peer closed: nothing more goes out
+                }
+                match m {
+                    Out::Close(code, reason) => {
+                        ws.codec.close(wbuf, code, &reason);
+                        ws.closing = Some(now);
+                        ws.queue.clear();
+                        ws.bytes = 0;
+                        close_started = true;
+                    }
+                    Out::Text(b) => write_frame(wbuf, OpCode::Data(Data::Text), &b),
+                    Out::Binary(b) => write_frame(wbuf, OpCode::Data(Data::Binary), &b),
+                    Out::Ping => write_frame(wbuf, OpCode::Control(Control::Ping), &[]),
                 }
             }
         }
@@ -2936,7 +2922,7 @@ impl Core {
             c.stuck = Some(now);
         }
         if c.pending() == 0 && c.live_ws() && !c.ws.as_ref().unwrap().queue.is_empty() {
-            // tungstenite takes the next messages
+            // the next queued messages go in
             return self.service(idx);
         }
         let mut go_on = false;
@@ -3060,36 +3046,30 @@ impl Core {
                 ws.paused = true;
                 break None;
             }
-            match ws.ctx.read(&mut io) {
-                Ok(Message::Text(t)) => self.msgs.ws(ws.id, WS_TEXT, 0, t.as_bytes()),
-                Ok(Message::Binary(b)) => self.msgs.ws(ws.id, WS_BINARY, 0, &b),
-                // the close of the peer (or its answer to ours).
-                // tungstenite answers it.
-                Ok(Message::Close(f)) => {
+            match ws.codec.read(&mut io) {
+                Ok(Got::Text) => self.msgs.ws(ws.id, WS_TEXT, 0, ws.codec.msg()),
+                Ok(Got::Binary) => self.msgs.ws(ws.id, WS_BINARY, 0, ws.codec.msg()),
+                // the close of the peer (or its answer to ours), answered
+                // by the codec
+                Ok(Got::Close(code, reason)) => {
                     if ws.code.is_none() {
-                        ws.code = Some(close_parts(f));
+                        ws.code = Some((code, reason));
                     }
                 }
-                // tungstenite answers a ping itself
-                Ok(_) => {}
-                Err(WsError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                // the codec answers a ping itself
+                Ok(Got::Control) => {}
+                Err(Fail::WouldBlock) => {
                     // the share of this turn is used up: more may wait
                     again = io.left == 0
                         || io.tls.as_mut().is_some_and(|t| std::mem::take(&mut t.more));
                     break None;
                 }
-                Err(WsError::Io(e)) if e.kind() == ErrorKind::Interrupted => {}
                 // the close handshake is over
-                Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => break Some(None),
-                Err(WsError::Capacity(_)) => break Some(Some(CloseCode::Size)),
-                Err(WsError::Utf8(_)) => break Some(Some(CloseCode::Invalid)),
-                Err(WsError::Protocol(
-                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                )) => {
-                    return self.kill(idx);
-                }
-                Err(WsError::Protocol(_)) => break Some(Some(CloseCode::Protocol)),
-                Err(_) => return self.kill(idx),
+                Err(Fail::Closed) => break Some(None),
+                Err(Fail::Size) => break Some(Some(CloseCode::Size)),
+                Err(Fail::Utf8) => break Some(Some(CloseCode::Invalid)),
+                Err(Fail::Protocol) => break Some(Some(CloseCode::Protocol)),
+                Err(Fail::Reset | Fail::Io) => return self.kill(idx),
             }
         };
         // any bytes from the client show it is there (see `Ws::ping`)
@@ -3106,15 +3086,7 @@ impl Core {
             Some(Some(code)) => {
                 let ws = c.ws.as_mut().unwrap();
                 ws.code = Some((u16::from(code), Vec::new()));
-                let mut io = WsIo {
-                    sock: &c.sock,
-                    tls: &mut c.tls,
-                    out: &mut c.wbuf,
-                    left: 0,
-                    hup: false,
-                    drained: false,
-                };
-                let _ = ws.ctx.close(&mut io, close_frame(code));
+                ws.codec.close(&mut c.wbuf, Some(u16::from(code)), b"");
                 c.shut = true;
             }
         }
@@ -3605,22 +3577,44 @@ impl Core {
         if ws.told || ws.closing.is_some() {
             return;
         }
+        // `addUtf8Text` may give bytes that are not UTF-8: drop them
+        if kind & 0xff == 2 && std::str::from_utf8(body).is_err() {
+            return;
+        }
+        let data = kind & 0xff != 4;
+        let c = &mut self.conns[idx];
+        if data && c.live_ws() && c.pending() < WS_HOLD {
+            let ws = c.ws.as_mut().unwrap();
+            // over the cap: the queue closes it with 1008
+            if ws.queue.is_empty() && body.len() <= ws.cap {
+                // the usual case: straight into the write buffer
+                if !ws.codec.done() {
+                    self.wpool.lend(&mut c.wbuf);
+                    let op = if kind & 0xff == 2 {
+                        Data::Text
+                    } else {
+                        Data::Binary
+                    };
+                    write_frame(&mut c.wbuf, OpCode::Data(op), body);
+                    self.touch(idx);
+                }
+                return;
+            }
+        }
+        let ws = c.ws.as_mut().unwrap();
         let m = match kind & 0xff {
-            2 => match Utf8Bytes::try_from(body.to_vec()) {
-                Ok(text) => Message::Text(text),
-                Err(_) => return, // Dart always sends UTF-8
-            },
-            3 => Message::Binary(Bytes::copy_from_slice(body)),
+            2 => Out::Text(body.to_vec()),
+            3 => Out::Binary(body.to_vec()),
             _ => {
-                let frame = (status != 0).then(|| CloseFrame {
-                    code: CloseCode::from(status),
-                    reason: Utf8Bytes::try_from(body.to_vec())
-                        .unwrap_or_else(|_| Utf8Bytes::from_static("")),
-                });
-                Message::Close(frame)
+                let reason = if std::str::from_utf8(body).is_ok() {
+                    body.to_vec()
+                } else {
+                    Vec::new()
+                };
+                Out::Close((status != 0).then_some(status), reason)
             }
         };
-        if !matches!(m, Message::Close(_)) && ws.bytes + m.len() > ws.cap {
+        if !matches!(m, Out::Close(..)) && ws.bytes + m.len() > ws.cap {
             // the client reads too slowly: close with 1008 and drop the queue
             ws.queue.clear();
             ws.bytes = 0;
@@ -3636,7 +3630,7 @@ impl Core {
             c.ws.as_mut()
                 .unwrap()
                 .queue
-                .push_back(Message::Close(close_frame(CloseCode::Policy)));
+                .push_back(close_out(CloseCode::Policy));
             c.shut = true;
         } else {
             ws.bytes += m.len();
@@ -4566,6 +4560,11 @@ pub mod fuzz {
     /// HPACK: see `h2::hpack::fuzz`.
     pub fn hpack(data: &[u8]) {
         crate::h2::hpack::fuzz(data)
+    }
+
+    /// WebSocket frames: see `wsframe::fuzz`.
+    pub fn ws_frames(data: &[u8]) {
+        crate::wsframe::fuzz(data)
     }
 
     /// The defaults of `NativeHttpServer.bind` in lib/src/server.dart
