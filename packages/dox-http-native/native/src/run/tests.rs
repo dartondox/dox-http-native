@@ -20,6 +20,7 @@ fn limits() -> Limits {
         max_streams: 250,
         reset_burst: 0,
         reset_rate: crate::h2::RESET_RATE,
+        stream: false,
     }
 }
 
@@ -143,8 +144,40 @@ fn file_answer(r: &Rec, t: &str, out: &mut Vec<u8>) {
 /// `/liar` and `/short` do the same with `content-length` 5, 3 and 9,
 /// `/trailers` with trailers on the end.
 /// `/zip` gzips, `/large` sends 8 MiB. Anything else: the target and the
-/// body.
+/// body. A streamed body (flag bit 4) is read whole first, each part acked
+/// at once, then answered the same way. `/early` answers 404 at once
+/// without reading it, `/slow` never reads (nor acks) it.
 fn app(r: &Rec, out: &mut Vec<u8>) {
+    if r.kind() == 0 && r.flags & 16 != 0 {
+        match r.target.as_str() {
+            "/early" => ans(out, r.id, 404, 0, b"", b"no"),
+            "/slow" => {}
+            t => {
+                STREAMED.with(|m| m.borrow_mut().insert(r.id, (t.to_string(), Vec::new())));
+            }
+        }
+        return;
+    }
+    match r.kind() {
+        7 => {
+            STREAMED.with(|m| {
+                if let Some(e) = m.borrow_mut().get_mut(&r.id) {
+                    e.1.extend_from_slice(&r.body);
+                    ans(out, r.id, 0, 10, b"", &(r.body.len() as u64).to_le_bytes());
+                }
+            });
+            return;
+        }
+        8 => {
+            if let Some((t, body)) = STREAMED.with(|m| m.borrow_mut().remove(&r.id))
+                && r.code == 0
+            {
+                ans(out, r.id, 200, 0, b"", &[t.as_bytes(), &body].concat());
+            }
+            return;
+        }
+        _ => {}
+    }
     match r.kind() {
         0 => match r.target.as_str() {
             t @ ("/ws" | "/bye" | "/flood" | "/huge" | "/badtext" | "/big" | "/wide")
@@ -229,6 +262,12 @@ fn app(r: &Rec, out: &mut Vec<u8>) {
         k @ (1 | 2) => ans(out, r.id, 0, k as u16 + 1, b"", &r.body),
         _ => {}
     }
+}
+
+thread_local! {
+    /// streamed bodies the test app reads: request id to (target, bytes)
+    static STREAMED: std::cell::RefCell<HashMap<u64, (String, Vec<u8>)>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// One turn, like Dart: run, then let the app answer. Returns the records.
@@ -4405,4 +4444,643 @@ fn unloaded_open_reads_the_same_bytes() {
         assert!(matches!(src.take(&mut out, k, k), Took::Some(_)));
     }
     assert!(out == data, "read again from the file");
+}
+
+/// Limits for the streamed body tests: 4 MiB bodies, 8 MiB forms.
+fn big_limits() -> Limits {
+    Limits {
+        body: 4 << 20,
+        multipart: 8 << 20,
+        stream: true,
+        ..limits()
+    }
+}
+
+/// Runs `core` for `ms` with no answers and no acks. Returns the records
+/// and checks after each call that Rust holds at most one window of a
+/// streamed body: no body bytes kept, at most [BODY_WINDOW] not acked,
+/// and a small read buffer.
+fn run_quiet(core: &mut Core, inb: &mut [u8], ms: u64) -> Vec<Rec> {
+    let mut got = Vec::new();
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        let n = core.run(&[], inb, 1000).unwrap();
+        got.extend(records(&inb[..n]));
+        for (_, c) in core.conns.iter() {
+            assert!(
+                c.rbuf.len() <= 4 * READ_ROOM,
+                "read buffer {}",
+                c.rbuf.len()
+            );
+            if let Some(b) = &c.body {
+                assert!(b.data.is_empty() && b.owed <= BODY_WINDOW, "{}", b.owed);
+            }
+        }
+    }
+    got
+}
+
+/// Sends `head` and `len` body bytes on a thread. Gives the socket.
+fn upload(port: u16, head: &[u8], len: usize) -> (StdStream, std::thread::JoinHandle<()>) {
+    let s = connect(port);
+    let mut w = s.try_clone().unwrap();
+    let head = head.to_vec();
+    let t = std::thread::spawn(move || {
+        let _ = w.write_all(&head);
+        let part = vec![b'x'; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let k = left.min(part.len());
+            if w.write_all(&part[..k]).is_err() {
+                return;
+            }
+            left -= k;
+        }
+    });
+    (s, t)
+}
+
+/// A body of up to STREAM_MIN comes whole in the record, as before. A
+/// bigger one: the record first (flag bit 4, no body), then parts. Rust
+/// stops reading at one window until Dart acks, and the body is whole
+/// once Dart reads it.
+#[test]
+fn big_body_streams_with_acks_and_small_body_does_not() {
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let small = vec![b'a'; STREAM_MIN];
+    let mut s = connect(port);
+    let head = format!(
+        "POST /s HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        small.len()
+    );
+    s.write_all(&[head.as_bytes(), &small].concat()).unwrap();
+    let got = collect(&mut core, &mut inb, 1);
+    assert_eq!(got[0].flags & 16, 0, "small body streamed");
+    assert_eq!(got[0].body, small);
+    // 3 MiB: Dart does not ack, so Rust holds one window
+    let len = 3 << 20;
+    let head = format!("POST /b HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (_s2, t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 300);
+    let rec = got.iter().find(|r| r.kind() == 0).expect("the record");
+    assert!(rec.flags & 16 != 0 && rec.body.is_empty() && rec.target == "/b");
+    let parts: usize = got
+        .iter()
+        .filter(|r| r.kind() == BODY_PART)
+        .map(|r| r.body.len())
+        .sum();
+    assert!((1..=BODY_WINDOW).contains(&parts), "{parts}");
+    assert!(!got.iter().any(|r| r.kind() == BODY_END));
+    // Dart acks what it got: the rest comes, then the end
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 0, 10, b"", &(parts as u64).to_le_bytes());
+    let (mut total, mut end) = (parts, None);
+    let stop = Instant::now() + Duration::from_secs(5);
+    while end.is_none() && Instant::now() < stop {
+        let n = core.run(&out, &mut inb, 1000).unwrap();
+        out.clear();
+        for r in records(&inb[..n]) {
+            if r.kind() == BODY_PART {
+                total += r.body.len();
+                ans(
+                    &mut out,
+                    r.id,
+                    0,
+                    10,
+                    b"",
+                    &(r.body.len() as u64).to_le_bytes(),
+                );
+            } else if r.kind() == BODY_END {
+                end = Some(r.code);
+            }
+        }
+    }
+    assert_eq!((total, end), (len, Some(0)));
+    t.join().unwrap();
+}
+
+/// The unknown route of the audit: a multipart form to a path with no
+/// route. Dart answers 404 before it reads: Rust holds no more than one
+/// window meanwhile, then drops the rest as it comes, and the connection
+/// takes the next request.
+#[test]
+fn early_answer_drops_the_rest_of_a_big_body() {
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = 6 << 20;
+    let head = format!(
+        "POST /nothing HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: {len}\r\n\r\n"
+    );
+    let (mut s, t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    assert!(rec.flags & 16 != 0);
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 404, 0, b"", b"no");
+    let n = core.run(&out, &mut inb, 1000).unwrap();
+    let ends: Vec<u16> = records(&inb[..n])
+        .iter()
+        .filter(|r| r.kind() == BODY_END)
+        .map(|r| r.code)
+        .collect();
+    assert_eq!(ends, [2], "the answer came first");
+    // the rest is read and dropped: no parts, no bytes kept
+    let stop = Instant::now() + Duration::from_secs(5);
+    while !t.is_finished() && Instant::now() < stop {
+        let got = run_quiet(&mut core, &mut inb, 20);
+        assert!(got.iter().all(|r| r.kind() != BODY_PART));
+    }
+    t.join().unwrap();
+    s.write_all(b"GET /after HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let got = run_quiet(&mut core, &mut inb, 200);
+    assert!(got.iter().any(|r| r.target == "/after"), "keep-alive");
+    let mut back = Vec::new();
+    ans(&mut back, got[0].id, 200, 0, b"", b"ok");
+    core.run(&back, &mut inb, 1000).unwrap();
+    let mut text = Vec::new();
+    let _ = s.read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        text.starts_with("HTTP/1.1 404") && text.ends_with("ok"),
+        "{text:?}"
+    );
+}
+
+/// The same through the test app on HTTP/1.1: `/early` answers 404 at once.
+#[test]
+fn early_404_on_a_big_upload_reaches_the_client() {
+    let (port, _) = serve(big_limits());
+    let len = 3 << 20;
+    let head =
+        format!("POST /early HTTP/1.1\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+    let (mut s, t) = upload(port, head.as_bytes(), len);
+    let mut text = Vec::new();
+    let _ = s.read_to_end(&mut text);
+    t.join().unwrap();
+    assert!(String::from_utf8_lossy(&text).starts_with("HTTP/1.1 404"));
+}
+
+/// A chunked body streams once it passes STREAM_MIN, and fails with 413
+/// once it passes its limit: Dart gets BODY_END 1, the client 413.
+#[test]
+fn streamed_chunked_body_over_the_limit_fails() {
+    let lim = Limits {
+        body: 200_000,
+        stream: true,
+        ..limits()
+    };
+    let (port, log) = serve(lim);
+    let mut s = connect(port);
+    s.write_all(b"POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let chunk = [b"8000\r\n".as_slice(), &[b'y'; 0x8000], b"\r\n"].concat();
+    for _ in 0..8 {
+        if s.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    let _ = s.write_all(b"0\r\n\r\n");
+    let mut text = Vec::new();
+    let _ = s.read_to_end(&mut text);
+    assert!(String::from_utf8_lossy(&text).starts_with("HTTP/1.1 413"));
+    let end = wait_for(&log, |r| r.kind() == BODY_END);
+    assert_eq!(end.code, 1);
+    // under the limit: the whole body arrives (the app reads it)
+    let mut s = connect(port);
+    s.write_all(b"POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    for _ in 0..4 {
+        s.write_all(&chunk).unwrap();
+    }
+    s.write_all(b"0\r\n\r\n").unwrap();
+    let mut text = Vec::new();
+    let _ = s.read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        text.contains(&format!("content-length: {}\r\n", 2 + 4 * 0x8000)),
+        "{text:?}"
+    );
+}
+
+/// A streamed body that stops gets 408 (Dart did not answer yet) and
+/// BODY_END 1. While Rust waits for Dart's acks the timeout does not run.
+#[test]
+fn streamed_body_timeout() {
+    let (port, log) = serve(big_limits());
+    let mut s = connect(port);
+    s.write_all(b"POST /x HTTP/1.1\r\nContent-Length: 200000\r\n\r\n")
+        .unwrap();
+    s.write_all(&[b'z'; 100_000]).unwrap();
+    let mut text = Vec::new();
+    let _ = s.read_to_end(&mut text);
+    assert!(String::from_utf8_lossy(&text).starts_with("HTTP/1.1 408"));
+    assert_eq!(wait_for(&log, |r| r.kind() == BODY_END).code, 1);
+    // `/slow` never acks: the window fills, and no 408 comes
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = 3 << 20;
+    let head = format!("POST /slow HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (_s, _t) = upload(port, head.as_bytes(), len);
+    run_quiet(&mut core, &mut inb, 200);
+    let (_, c) = core.conns.iter().next().unwrap();
+    assert!(c.body.as_ref().is_some_and(|b| b.full()));
+    assert!(after(&mut core, &mut inb, Duration::from_secs(1)).is_empty());
+    let (_, c) = core.conns.iter().next().unwrap();
+    assert!(c.body.is_some() && c.slots.len() == 1, "no 408 while full");
+}
+
+/// Reads all parts of the streamed body of `rec`, each acked at once,
+/// until BODY_END. `out` goes to Rust first. Gives the bytes and the end.
+fn read_body(
+    core: &mut Core,
+    inb: &mut [u8],
+    mut out: Vec<u8>,
+    mut total: usize,
+) -> (usize, Option<u16>) {
+    let mut end = None;
+    let stop = Instant::now() + Duration::from_secs(5);
+    while end.is_none() && Instant::now() < stop {
+        let n = core.run(&out, inb, 1000).unwrap();
+        out.clear();
+        for r in records(&inb[..n]) {
+            if r.kind() == BODY_PART {
+                total += r.body.len();
+                ans(
+                    &mut out,
+                    r.id,
+                    0,
+                    10,
+                    b"",
+                    &(r.body.len() as u64).to_le_bytes(),
+                );
+            } else if r.kind() == BODY_END {
+                end = Some(r.code);
+            }
+        }
+    }
+    (total, end)
+}
+
+/// A handler that sends the head of its answer first (a pipe, a proxy, a
+/// progress page) and reads the body after gets all of it: only a done
+/// answer ends the body early (BODY_END 2).
+#[test]
+fn a_flushed_answer_head_does_not_end_the_body() {
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = 3 << 20;
+    let head = format!("POST /pipe HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (mut s, t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    let parts: usize = got
+        .iter()
+        .filter(|r| r.kind() == BODY_PART)
+        .map(|r| r.body.len())
+        .sum();
+    let mut out = Vec::new();
+    ans(
+        &mut out,
+        rec.id,
+        200,
+        6,
+        b"",
+        &[&rec.id.to_le_bytes()[..], b"ab"].concat(),
+    );
+    ans(&mut out, rec.id, 0, 10, b"", &(parts as u64).to_le_bytes());
+    assert_eq!(read_body(&mut core, &mut inb, out, parts), (len, Some(0)));
+    t.join().unwrap();
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 0, 8, b"", b"");
+    core.run(&out, &mut inb, 1000).unwrap();
+    s.write_all(b"GET /after HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let after = got
+        .iter()
+        .find(|r| r.target == "/after")
+        .expect("keep-alive");
+    let mut back = Vec::new();
+    ans(&mut back, after.id, 200, 0, b"", b"ok");
+    core.run(&back, &mut inb, 1000).unwrap();
+    let mut text = Vec::new();
+    let _ = s.read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        text.starts_with("HTTP/1.1 200") && text.ends_with("ok"),
+        "{text:?}"
+    );
+    // a streamed answer that ends before the body does: BODY_END 2
+    let (mut core, port) = new_core(big_limits());
+    let head = format!("POST /pipe HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (_s, _t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    let mut out = Vec::new();
+    ans(
+        &mut out,
+        rec.id,
+        200,
+        6,
+        b"",
+        &[&rec.id.to_le_bytes()[..], b"ab"].concat(),
+    );
+    let n = core.run(&out, &mut inb, 1000).unwrap();
+    assert!(records(&inb[..n]).iter().all(|r| r.kind() != BODY_END));
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 0, 8, b"", b"");
+    let n = core.run(&out, &mut inb, 1000).unwrap();
+    let got = [records(&inb[..n]), run_quiet(&mut core, &mut inb, 50)].concat();
+    let ends: Vec<u16> = got
+        .iter()
+        .filter(|r| r.kind() == BODY_END)
+        .map(|r| r.code)
+        .collect();
+    assert_eq!(ends, [2]);
+}
+
+/// A client that sends all of a big body and then closes its side
+/// (FIN) while the window is full: the rest of the body still comes.
+#[test]
+fn a_half_close_after_a_whole_body_keeps_the_body() {
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = BODY_WINDOW + 20_000;
+    let head = format!("POST /h HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (s, t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 300);
+    // the rest waits in the kernel: it fits, so the client ends its side
+    t.join().unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(
+        got.iter().all(|r| r.kind() != BODY_END),
+        "the window is full"
+    );
+    let rec = got.iter().find(|r| r.kind() == 0).expect("the record");
+    let parts: usize = got
+        .iter()
+        .filter(|r| r.kind() == BODY_PART)
+        .map(|r| r.body.len())
+        .sum();
+    assert_eq!(parts, BODY_WINDOW);
+    // a small ack: the last bytes and the FIN are read, and the window is
+    // full again before all of them are parsed
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 0, 10, b"", &10_000u64.to_le_bytes());
+    assert_eq!(read_body(&mut core, &mut inb, out, parts), (len, Some(0)));
+}
+
+/// HTTP/2, a body with no length: `go_big` makes the record and the first
+/// part in one step. When the record finds no room in `inb`, a service of
+/// the connection (an answer, an ack or a timer) and then a turn of
+/// messages only must not give Dart that part before its record: Dart
+/// would drop it, and its bytes would be lost.
+#[test]
+fn http2_first_part_never_comes_before_its_record() {
+    use crate::h2::frame;
+    use crate::h2::hpack::encode_field;
+    let (mut core, port) = new_core(big_limits());
+    let mut req = PREFACE.to_vec();
+    frame::write(&mut req, frame::SETTINGS, 0, 0, b"");
+    let mut block = Vec::new();
+    for (n, v) in [(":method", "POST"), (":scheme", "http"), (":path", "/up")] {
+        encode_field(n.as_bytes(), v.as_bytes(), &mut block);
+    }
+    frame::write_headers(&mut req, 1, &block, false, 16 * 1024);
+    let part = vec![3u8; 16 * 1024];
+    for _ in 0..5 {
+        frame::write(&mut req, frame::DATA, 0, 1, &part);
+    }
+    let sent = 5 * part.len();
+    let mut s = connect(port);
+    s.write_all(&req).unwrap();
+    // no room for the record
+    let mut small = vec![0u8; 8];
+    let stop = Instant::now() + Duration::from_secs(5);
+    let mut held = false;
+    while !held && Instant::now() < stop {
+        assert!(matches!(core.run(&[], &mut small, 1000), Ok(0) | Err(_)));
+        held = core
+            .conns
+            .iter()
+            .any(|(_, c)| c.h2.as_ref().is_some_and(|h| h.held.is_some()));
+    }
+    assert!(held, "the record waits for room");
+    let idx = core.conns.iter().next().unwrap().0;
+    core.service(idx); // eg. Dart answered another stream of it
+    core.msgs_left = true; // the next turn carries only messages
+    let mut inb = vec![0u8; 1 << 18];
+    let mut recs = Vec::new();
+    while Instant::now() < stop {
+        let n = core.run(&[], &mut inb, 1000).unwrap();
+        recs.extend(records(&inb[..n]));
+        let got: usize = recs
+            .iter()
+            .filter(|r| r.kind() == BODY_PART)
+            .map(|r| r.body.len())
+            .sum();
+        if got == sent {
+            break;
+        }
+    }
+    assert_eq!(recs[0].kind(), 0, "the record first");
+    assert!(recs[0].flags & 16 != 0);
+    let got: usize = recs
+        .iter()
+        .filter(|r| r.kind() == BODY_PART)
+        .map(|r| r.body.len())
+        .sum();
+    assert_eq!(got, sent, "no byte lost");
+}
+
+/// A `Content-Length` over the limit (read and dropped, then 413) keeps
+/// no byte and reserves no buffer for it, with streaming on or off.
+#[test]
+fn a_length_over_the_limit_reserves_nothing() {
+    for stream in [false, true] {
+        let lim = Limits {
+            body: 1000,
+            stream,
+            ..limits()
+        };
+        let head = b"POST / HTTP/1.1\r\ncontent-length: 2000\r\n\r\n";
+        let Step::Body(_, b, _) = parse_one(head, 1, &[0; 18], &mut [], 0, &lim, Instant::now())
+        else {
+            panic!("no body read");
+        };
+        assert!(b.too_big && b.data.capacity() == 0, "{stream}");
+    }
+}
+
+/// Reads what the client gets for 300 ms. True when `want` is in it.
+fn expect_head(s: &mut StdStream, want: &[u8]) -> bool {
+    s.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut got = Vec::new();
+    while let Ok(k @ 1..) = s.read(&mut buf) {
+        got.extend_from_slice(&buf[..k]);
+    }
+    got.windows(want.len()).any(|w| w == want)
+}
+
+/// `Expect: 100-continue` on a big streamed body: the go waits until Dart
+/// reads the body, so a request that Dart answers first (404) never makes
+/// the client upload it. A small body keeps the go at once.
+#[test]
+fn big_body_continue_goes_when_dart_reads() {
+    const GO: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = 3 << 20;
+    let head = format!("POST /b HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {len}\r\n\r\n");
+    let mut s = connect(port);
+    s.write_all(head.as_bytes()).unwrap();
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    assert!(!expect_head(&mut s, GO), "no go before Dart reads");
+    // Dart reads: its first ack (also of 0 bytes) sends the go
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 0, 10, b"", &0u64.to_le_bytes());
+    core.run(&out, &mut inb, 1000).unwrap();
+    assert!(expect_head(&mut s, GO), "the go after the first ack");
+    // answered first: no go, the connection drops the body as it comes
+    let (mut core, port) = new_core(big_limits());
+    let mut s = connect(port);
+    s.write_all(head.as_bytes()).unwrap();
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 404, 0, b"", b"no");
+    ans(&mut out, rec.id, 0, 10, b"", &0u64.to_le_bytes());
+    core.run(&out, &mut inb, 1000).unwrap();
+    // the client may never send the body: the answer says close, and
+    // the connection closes (no next request is read as body bytes)
+    s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let (mut text, mut buf) = (Vec::new(), [0u8; 4096]);
+    let stop = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < stop, "the connection closes");
+        let _ = core.run(&[], &mut inb, 10);
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => text.extend_from_slice(&buf[..k]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(_) => {}
+        }
+    }
+    let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 404"), "{text:?}");
+    assert!(text.contains("connection: close"), "{text:?}");
+    assert!(!text.contains("100 continue"), "no go after the answer");
+}
+
+/// A drain (`closing`) that starts while a streamed body is read: the
+/// answer of that request says `Connection: close`.
+#[test]
+fn drain_during_a_streamed_body_answers_with_close() {
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = 3 << 20;
+    let head = format!("POST /d HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (mut s, _t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    core.conns.iter_mut().next().unwrap().1.closing = true;
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 200, 0, b"", b"ok");
+    core.run(&out, &mut inb, 1000).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let k = s.read(&mut buf).unwrap();
+    let text = String::from_utf8_lossy(&buf[..k]).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 200"), "{text:?}");
+    assert!(text.contains("connection: close"), "{text:?}");
+}
+
+/// HTTP/1.1: a handler writes over MAX_PENDING before it reads the body,
+/// and the client reads only after its upload. When the body window
+/// fills, Dart's acks must still bring the rest of the body.
+#[test]
+fn full_duplex_streamed_body_does_not_stall_on_a_full_write_side() {
+    let (mut core, port) = new_core(big_limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let len = 3 << 20;
+    let head = format!("POST /fd HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+    let (_s, t) = upload(port, head.as_bytes(), len);
+    let got = run_quiet(&mut core, &mut inb, 200);
+    let rec = got
+        .iter()
+        .find(|r| r.kind() == 0)
+        .expect("the record")
+        .clone();
+    let parts: usize = got
+        .iter()
+        .filter(|r| r.kind() == BODY_PART)
+        .map(|r| r.body.len())
+        .sum();
+    // the answer side is full and the client does not read: more than any
+    // socket buffer holds
+    let (_, c) = core.conns.iter_mut().next().unwrap();
+    c.wbuf.resize(c.wbuf.len() + (64 << 20), b'.');
+    let mut out = Vec::new();
+    ans(&mut out, rec.id, 0, 10, b"", &(parts as u64).to_le_bytes());
+    assert_eq!(read_body(&mut core, &mut inb, out, parts), (len, Some(0)));
+    t.join().unwrap();
+}
+
+/// A held HTTP/2 request: its REQUEST_GONE waits for its record.
+#[test]
+fn http2_request_gone_waits_for_a_held_record() {
+    use crate::h2::frame;
+    let (mut core, port) = new_core(limits());
+    let mut small = vec![0u8; 24]; // no request record fits
+    let mut req = grpc_head(true, 1, "/a.B/C");
+    frame::write(&mut req, frame::DATA, 0, 1, b"ab");
+    let mut s = connect(port);
+    s.write_all(&req).unwrap();
+    for _ in 0..20 {
+        let _ = core.run(&[], &mut small, 10); // Err: no room
+    }
+    let (idx, c) = core.conns.iter_mut().next().unwrap();
+    let h2 = c.h2.as_mut().unwrap();
+    assert!(h2.held.is_some(), "the record is held");
+    h2.gone.push(0); // eg. the stream dies now
+    core.service(idx);
+    assert!(
+        records(&core.msgs.buf)
+            .iter()
+            .all(|r| r.kind() != crate::REQUEST_GONE),
+        "gone before its record"
+    );
+    let mut inb = vec![0u8; 1 << 18];
+    let got = run_for(&mut core, &mut inb, 100);
+    let kinds: Vec<u32> = got.iter().map(|r| r.kind()).collect();
+    let at = |k: u32| kinds.iter().position(|&x| x == k);
+    assert!(at(0) < at(crate::REQUEST_GONE), "{kinds:?}");
 }

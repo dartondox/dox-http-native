@@ -434,6 +434,67 @@ void main() {
     expect(utf8.decode(a.body), echoOf(body));
   });
 
+  test('streamBodies: a big body streams, a small one comes whole', () async {
+    NativeHttpServer on = await NativeHttpServer.bind(
+      0,
+      address: '127.0.0.1',
+      http2: true,
+      maxBodySize: 4 << 20,
+      streamBodies: true,
+    );
+    Completer<String> late = Completer<String>();
+    on.listen((HttpRequest req) async {
+      if (req.uri.path == '/late') {
+        // the answer is all sent first, then a read
+        await req.response.close();
+        try {
+          await for (List<int> _ in req) {}
+          late.complete('whole');
+        } on HttpException {
+          late.complete('error');
+        }
+        return;
+      }
+      int length = 0;
+      try {
+        await for (List<int> part in req) {
+          length += part.length;
+        }
+      } on HttpException {
+        return; // over the limit: Rust answered 413
+      }
+      req.response.write('${(req as NativeRequest).isStreamed} $length');
+      await req.response.close();
+    });
+    ClientTransportConnection h = await connect(on.port);
+    Future<String> post(int size) async {
+      Answer a = await request(h, '/x', method: 'POST', body: bytes(size));
+      return '${a.status} ${utf8.decode(a.body)}';
+    }
+
+    expect(await post(1000), '200 false 1000');
+    expect(await post(3 << 20), '200 true ${3 << 20}');
+    expect(await post(5 << 20), startsWith('413'));
+    expect(await post(10), '200 false 10');
+    // a big body cut by the answer: the read fails, it never looks whole
+    Answer a = await request(h, '/late', method: 'POST', body: bytes(3 << 20));
+    expect(a.status, 200);
+    expect(await late.future, 'error');
+    // gRPC (any case, as Rust): the call ends with the answer, cleanly
+    late = Completer<String>();
+    ClientTransportStream g = h.makeRequest(<Header>[
+      Header.ascii(':method', 'POST'),
+      Header.ascii(':scheme', 'http'),
+      Header.ascii(':path', '/late'),
+      Header.ascii('content-type', 'Application/GRPC+proto'),
+    ]);
+    g.sendData(bytes(1000));
+    await g.incomingMessages.drain<void>();
+    expect(await late.future, 'whole');
+    await h.finish();
+    await on.close(force: true);
+  });
+
   test('a body over the limit gets 413, other streams go on', () async {
     List<Answer> all = await Future.wait(<Future<Answer>>[
       request(c, '/echo', method: 'POST', body: bytes(7 << 20)),

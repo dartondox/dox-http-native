@@ -28,14 +28,17 @@ pub(crate) struct Recv {
     pub(crate) window: i64,
     /// when the last DATA came (for the body timeout)
     pub(crate) last: Instant,
-    /// the body goes to Dart in parts (BODY_PART), with no size limit and
-    /// no body timeout
+    /// the body goes to Dart in parts (BODY_PART). gRPC: no size limit and
+    /// no body timeout. A big body keeps both (see `big`).
     pub(crate) streamed: bool,
     /// streamed: body bytes given to Dart so far
     pub(crate) taken: u64,
     /// streamed: window bytes Dart acked (BODY_ACK) and padding, not
     /// given back to the client yet
     pub(crate) acked: u64,
+    /// a big body (see `STREAM_MIN`), not gRPC: it streams, but keeps
+    /// `max` and the body timeout
+    pub(crate) big: bool,
 }
 
 /// The state that only some streams need: a gzip answer, a streamed

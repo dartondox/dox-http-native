@@ -80,7 +80,7 @@ How it works:
 Requests and answers:
 
 - One connection has a maximum of `maxConcurrentStreams` open requests. The default is 250. More requests get `REFUSED_STREAM`.
-- The server reads a request body fully before the handler gets it, as on HTTP/1.1. The limits are the same: `maxBodySize`, `maxMultipartSize` and `bodyTimeout`.
+- Request bodies work as on HTTP/1.1, also with `streamBodies`. The limits are the same: `maxBodySize`, `maxMultipartSize` and `bodyTimeout`.
 - A body over the limit gets `413`, and a slow body gets `408`. Only that stream stops. The other streams and the connection continue.
 - A request header block over 16 KiB gets `431` on its stream. A block over 64 KiB closes the connection.
 - Streamed answers (`addStream`, `flush`) go out as DATA frames. The windows of the client give the same backpressure as on HTTP/1.1.
@@ -232,6 +232,9 @@ Requests:
 - If the `Content-Length` is too large and the request has `Expect: 100-continue`, the client gets `413` before it sends the body.
 - All other bodies that are too large are read and dropped first. Thus the client sees the `413`.
 - The client gets `408` when it sends no body bytes for `bodyTimeout`. This is idle time, and the default is 120 seconds. A slow upload that does not stop is permitted.
+- By default, the server reads each body whole before the handler gets the request.
+- With `streamBodies: true` in `bind`, a body of 64 KB or less still comes whole. A bigger body streams: the handler gets the request first, and `request.isStreamed` is true. Read the body from the request stream. The server keeps a maximum of 1 MB of a body that the handler did not read. Then it stops the read from the client. Use it on a server that is open to the internet: an unknown route or a failed auth check then costs no upload buffer.
+- With `streamBodies`, if the handler sends all of its answer before it reads a streamed body (for example a 404), the server drops the rest of the body. On HTTP/1.1, the connection stays open. A read of the body after this gets an `HttpException`. A handler that only flushes the head first and then reads gets all of the body.
 
 Answers:
 

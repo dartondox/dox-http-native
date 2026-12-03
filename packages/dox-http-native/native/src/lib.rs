@@ -49,19 +49,33 @@
 //! ([REQUEST_GONE]): the connection closed while this request (the id) had
 //! no answer yet. Dart then completes `done` of its response.
 //!
-//! Streamed request body (HTTP/2 only, `content-type: application/grpc`,
-//! also `application/grpc+proto` or `application/grpc;...`): the request
-//! record comes as soon as the HEADERS do, with flag bit 4 and no body.
-//! Then records of kind 7 ([BODY_PART], id: the request id, body: the
-//! bytes) and one of kind 8 ([BODY_END], the remote_port field is the
-//! status). Parts that wait for Dart may be joined: a part can hold the
-//! bytes of many DATA frames. BODY_END status:
+//! Streamed request body: the request record comes before the body, with
+//! flag bit 4 and no body. Then records of kind 7 ([BODY_PART], id: the
+//! request id, body: the bytes) and one of kind 8 ([BODY_END], the
+//! remote_port field is the status). Parts that wait for Dart may be
+//! joined: a part can hold the bytes of many reads or DATA frames. Two
+//! kinds of request stream their body:
+//! - A big body, HTTP/1.1 and HTTP/2, only after `dox_stream_bodies` (off
+//!   by default: then the body is read whole first): a `Content-Length` over
+//!   [STREAM_MIN], or a body with no length (chunked) once more than
+//!   [STREAM_MIN] bytes came. So Dart routes the request before its body
+//!   is read: an unknown route or a failed auth check costs no body
+//!   buffer. The body limits and the body timeout stay as for a buffered
+//!   body. A smaller body comes whole in the record, as before.
+//! - gRPC (HTTP/2 only, `content-type: application/grpc`, also
+//!   `application/grpc+proto` or `application/grpc;...`): the record comes
+//!   as soon as the HEADERS do. No size limit and no body timeout.
+//!
+//! BODY_END status:
 //! - 0: the client ended the body cleanly.
-//! - 1: the client reset the stream, closed its side early or the
-//!   connection died. This is a real failure.
-//! - 2: the answer ended before the body, so we reset the stream with
-//!   NO_ERROR. This is not a failure: Dart closes the body stream without
-//!   an error.
+//! - 1: the body failed: the client reset the stream, closed its side
+//!   early, the connection died, the body went over its limit or got no
+//!   bytes for the body timeout. This is a real failure.
+//! - 2: Dart's answer was all sent (not only its head) before the body
+//!   ended. HTTP/2 resets the stream with NO_ERROR. HTTP/1.1 drops the
+//!   rest of the body as it comes, and the connection stays usable. Dart
+//!   gives a listener that still reads an error (the body is cut), but
+//!   ends a gRPC request stream cleanly.
 //!
 //! A request whose HEADERS end the stream has no body: it comes as a
 //! normal record, without bit 4. Dart answers bytes it consumed with
@@ -69,7 +83,8 @@
 //! the client get them back in its stream window and in the connection
 //! window (WINDOW_UPDATE). So the stream window (1 MiB) bounds the bytes
 //! that wait for Dart per stream, and the connection window (16 MiB) per
-//! connection.
+//! connection. HTTP/1.1 has no window: Rust stops reading the socket while
+//! Dart has 1 MiB of the body not acked (`BODY_WINDOW` in run.rs).
 //! The header lines of a kind 8 are trailers (HTTP/2 only): they go out in
 //! a last HEADERS frame.
 //!
@@ -174,10 +189,14 @@ const FILE_FAILED: u16 = 2;
 /// The connection of a request that has no answer yet is gone (id: the
 /// request id). Dart completes `response.done`.
 const REQUEST_GONE: u32 = 6;
-/// HTTP/2 streamed request body to Dart (flags bits 8 to 15): a part of
+/// Streamed request body to Dart (flags bits 8 to 15): a part of
 /// the body, and its end (see "Streamed request body" above)
 const BODY_PART: u32 = 7;
 const BODY_END: u32 = 8;
+/// A request body over this many bytes streams to Dart (see "Streamed
+/// request body" above). A smaller one comes whole in the record: the
+/// usual JSON body, with no extra record.
+const STREAM_MIN: usize = 64 * 1024;
 /// A body this big or bigger goes to Dart without a copy (external typed
 /// data). A smaller one is copied: for a few bytes a copy is cheaper than
 /// a finalizer.

@@ -2621,6 +2621,199 @@ mod conn {
         assert!(c.send(frame::DATA, 0, 19, &[0; 900]).is_empty());
     }
 
+    /// A POST header block with no content-length; `ct`: its content type.
+    fn post_open(ct: &str) -> Vec<u8> {
+        block(&[
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/none"),
+            ("content-type", ct),
+        ])
+    }
+
+    /// Sends `frames` DATA frames of 16 KiB on stream `id`.
+    fn data_n(c: &mut Client, id: u32, frames: usize) -> Vec<(Head, Vec<u8>)> {
+        let mut fs = Vec::new();
+        for _ in 0..frames {
+            fs.extend(c.send(frame::DATA, 0, id, &[7u8; 16_384]));
+        }
+        fs
+    }
+
+    /// The bytes and the ends of the body parts for Dart.
+    fn parts(c: &mut Client) -> (usize, Vec<(u32, u16)>) {
+        let mut n = 0;
+        let mut ends = Vec::new();
+        for (seq, kind, code, data) in to_dart(c) {
+            if kind == crate::BODY_END {
+                ends.push((seq, code));
+            }
+            n += data.len();
+        }
+        (n, ends)
+    }
+
+    /// Streaming off (the default of `bind`): a big body and a body with
+    /// no length are buffered whole, as before.
+    #[test]
+    fn with_streaming_off_a_big_body_is_buffered() {
+        let mut c = Client::with_max(250, 4 << 20);
+        c.send(frame::HEADERS, frame::END_HEADERS, 1, &post(5 * 16_384));
+        c.send(
+            frame::HEADERS,
+            frame::END_HEADERS,
+            3,
+            &post_open("text/plain"),
+        );
+        data_n(&mut c, 1, 4);
+        data_n(&mut c, 3, 6);
+        assert!(c.recs.is_empty() && to_dart(&mut c).is_empty());
+        c.send(frame::DATA, frame::END_STREAM, 1, &[7u8; 16_384]);
+        c.send(frame::DATA, frame::END_STREAM, 3, b"");
+        assert_eq!(record(&c.recs[0]).0, 8);
+        assert_eq!(c.bodies[0].len(), 5 * 16_384);
+        assert_eq!(record(&c.recs[1]).0, 8);
+        assert_eq!(c.bodies[1].len(), 6 * 16_384);
+    }
+
+    /// A small body comes whole. A big one (content-length over
+    /// STREAM_MIN) streams like gRPC: the record at once, parts, and its
+    /// stream window back only on Dart's acks. Nothing is buffered.
+    #[test]
+    fn a_big_body_streams_and_waits_for_acks() {
+        let mut c = Client::with_max(250, 4 << 20);
+        c.h2.stream_big = true;
+        c.send(frame::HEADERS, frame::END_HEADERS, 1, &post(1000));
+        c.send(frame::DATA, frame::END_STREAM, 1, &[1; 1000]);
+        assert_eq!(record(&c.recs[0]).0, 8, "small: buffered");
+        assert_eq!(c.bodies[0].len(), 1000);
+        c.send(frame::HEADERS, frame::END_HEADERS, 3, &post(3 << 20));
+        assert_eq!(record(&c.recs[1]).0, 8 | 16, "big: streamed");
+        let fs = data_n(&mut c, 3, 64);
+        assert!(
+            updates(&fs).iter().all(|u| u.0 == 0),
+            "no stream window back"
+        );
+        assert_eq!(c.h2.buffered, 0);
+        assert_eq!(c.h2.unacked, 1 << 20);
+        assert_eq!(parts(&mut c), (1 << 20, vec![]));
+        let fs = ack(&mut c, 1, 1 << 20);
+        assert_eq!(updates(&fs), [(3, 1 << 20)]);
+    }
+
+    /// A body with no length is buffered up to STREAM_MIN, then streams:
+    /// Dart gets the record and the bytes so far as one part.
+    #[test]
+    fn a_body_with_no_length_streams_once_it_is_big() {
+        let mut c = Client::with_max(250, 4 << 20);
+        c.h2.stream_big = true;
+        c.send(
+            frame::HEADERS,
+            frame::END_HEADERS,
+            1,
+            &post_open("text/plain"),
+        );
+        data_n(&mut c, 1, 4);
+        assert!(c.recs.is_empty() && c.h2.buffered == 4 * 16_384);
+        data_n(&mut c, 1, 1);
+        assert_eq!(record(&c.recs[0]).0, 8 | 16);
+        assert_eq!(c.h2.buffered, 0);
+        assert_eq!(parts(&mut c), (5 * 16_384, vec![]));
+        c.send(frame::DATA, frame::END_STREAM, 1, b"end");
+        assert_eq!(parts(&mut c), (3, vec![(0, 0)]));
+    }
+
+    /// A streamed big body over its limit: 413 when Dart did not answer
+    /// yet, and BODY_END 1. Dart's request is gone.
+    #[test]
+    fn a_streamed_body_over_its_limit_fails() {
+        let mut c = Client::with_max(250, 100_000);
+        c.h2.stream_big = true;
+        c.send(
+            frame::HEADERS,
+            frame::END_HEADERS,
+            1,
+            &post_open("text/plain"),
+        );
+        let fs = data_n(&mut c, 1, 7);
+        let heads: Vec<_> = fs.iter().filter(|f| f.0.kind == frame::HEADERS).collect();
+        assert_eq!(heads.len(), 1);
+        assert!(decode(&heads[0].1).contains(&(":status".into(), "413".into())));
+        assert_eq!(code(&fs), frame::NO_ERROR);
+        assert_eq!(parts(&mut c).1, [(0, 1)]);
+        assert_eq!(c.h2.gone, [0]);
+    }
+
+    /// Dart answers before it read the body (eg. 404 for no route): once
+    /// the answer is out, RST_STREAM NO_ERROR and BODY_END 2.
+    #[test]
+    fn an_early_answer_ends_a_big_body() {
+        let mut c = Client::with_max(250, 4 << 20);
+        c.h2.stream_big = true;
+        c.send(frame::HEADERS, frame::END_HEADERS, 1, &post(3 << 20));
+        data_n(&mut c, 1, 2);
+        let fs = c.answer(0, 404, b"", b"no");
+        assert!(kinds(&fs).contains(&(frame::RST_STREAM, 0, 1)));
+        assert_eq!(code(&fs), frame::NO_ERROR);
+        assert_eq!(parts(&mut c), (2 * 16_384, vec![(0, 2)]));
+        assert_eq!(c.h2.open(), 0);
+        assert_eq!(c.h2.unacked, 0);
+    }
+
+    /// The audit case: multipart forms to a path with no route, on 4
+    /// streams. Each holds at most its stream window (1 MiB) for Dart, not
+    /// the multipart limit, and nothing is buffered in Rust.
+    #[test]
+    fn multipart_to_no_route_holds_one_window_per_stream() {
+        let mut c = Client::with_max(250, 50 << 20); // forms up to 100 MiB
+        c.h2.stream_big = true;
+        let form = block(&[
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/no-such-route"),
+            ("content-type", "multipart/form-data; boundary=x"),
+            ("content-length", "104857600"),
+        ]);
+        for id in [1, 3, 5, 7] {
+            c.send(frame::HEADERS, frame::END_HEADERS, id, &form);
+            data_n(&mut c, id, 64);
+        }
+        assert_eq!(c.recs.len(), 4);
+        assert_eq!(c.h2.buffered, 0);
+        assert_eq!(c.h2.unacked, 4 << 20);
+        // one more byte on a stream is over its window
+        let fs = c.send(frame::DATA, 0, 1, b"x");
+        assert_eq!(code(&fs), frame::FLOW_CONTROL_ERROR);
+    }
+
+    /// The body timeout holds for a big body while the client may send,
+    /// not while its window waits for Dart.
+    #[test]
+    fn a_big_body_times_out_only_when_the_client_may_send() {
+        let wait = Duration::from_secs(10);
+        let mut c = Client::with_max(250, 4 << 20);
+        c.h2.stream_big = true;
+        let t0 = c.now;
+        c.send(frame::HEADERS, frame::END_HEADERS, 1, &post(3 << 20));
+        data_n(&mut c, 1, 1);
+        assert_eq!(c.h2.body_since(), Some(t0));
+        let mut out = Vec::new();
+        c.h2.expire(t0 + wait, wait, wait, DATE, &mut out);
+        let fs = frames(&out);
+        assert_eq!(fs[0].0.kind, frame::HEADERS);
+        assert!(decode(&fs[0].1).contains(&(":status".into(), "408".into())));
+        assert_eq!(parts(&mut c).1, [(0, 1)]);
+        // the window is used up: Dart is behind, no timeout
+        c.send(frame::HEADERS, frame::END_HEADERS, 3, &post(3 << 20));
+        data_n(&mut c, 3, 64);
+        assert_eq!(c.h2.body_since(), None);
+        // Dart acks: the timeout starts again from the ack
+        let later = t0 + 2 * wait;
+        let mut out = Vec::new();
+        c.h2.ack(1, 1 << 20, later, &mut out);
+        assert_eq!(c.h2.body_since(), Some(later));
+    }
+
     /// A streamed answer whose stream window stays 0 for SEND_WAIT is
     /// cancelled, while other streams go on. A WINDOW_UPDATE ends the wait.
     #[test]
@@ -3881,7 +4074,7 @@ mod conn {
 
     fn ack(c: &mut Client, seq: u32, n: u64) -> Vec<(Head, Vec<u8>)> {
         let mut out = Vec::new();
-        c.h2.ack(seq, n, &mut out);
+        c.h2.ack(seq, n, c.h2.now, &mut out);
         frames(&out)
     }
 

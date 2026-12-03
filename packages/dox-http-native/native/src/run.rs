@@ -49,7 +49,13 @@
 //!   chunked). Too big: 413. With `Expect: 100-continue` the 413 comes at
 //!   once, else the body is read and dropped first (up to [DRAIN_MAX]), so
 //!   the client sees the 413 and not a reset. No body bytes for the body
-//!   timeout: 408. A request head must be whole in the idle timeout
+//!   timeout: 408.
+//! - With `dox_stream_bodies`, a big body ([STREAM_MIN]) streams: Dart gets the request record at
+//!   once and the bytes as BODY_PART records. Rust holds at most
+//!   [BODY_WINDOW] of it: then it stops reading the socket until Dart acks
+//!   (BODY_ACK). When Dart's answer is done before the body ended, Rust drops the
+//!   rest of the body as it comes (BODY_END 2). So no route, and no client,
+//!   makes Rust hold a whole upload. A request head must be whole in the idle timeout
 //!   (Dart's `idleTimeout`, 30 seconds by default), and an idle
 //!   connection closes after it.
 //! - When Rust closes a connection after an answer, it first closes its
@@ -80,10 +86,10 @@ use crate::filepool;
 use crate::h2::{H2, PREFACE};
 use crate::tls::{self, Certs, Tls};
 use crate::{
-    BODY_END, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, FILE_FAILED, FILE_SENT, Key, MAX_HEAD,
-    MAX_RESERVE, MIN_QUEUE, POST, REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT, STREAM_GONE,
-    STREAM_SENT, WS_BINARY, WS_CLOSED, WS_TEXT, WS_UNACKED, Zippers, bind, peer_bytes, post, rd16,
-    rd32, unbind,
+    BODY_END, BODY_PART, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, FILE_FAILED, FILE_SENT, Key,
+    MAX_HEAD, MAX_RESERVE, MIN_QUEUE, POST, REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT,
+    STREAM_GONE, STREAM_MIN, STREAM_SENT, WS_BINARY, WS_CLOSED, WS_TEXT, WS_UNACKED, Zippers, bind,
+    peer_bytes, post, rd16, rd32, unbind,
 };
 
 const LISTENER: Token = Token(0);
@@ -124,6 +130,12 @@ const BIG_BUF: usize = 1 << 20;
 const KEEP_WBUF: usize = 64 * 1024;
 /// Most bytes of spare write buffers one core keeps (see [WPool]).
 const WPOOL_BYTES: usize = 1 << 20;
+/// HTTP/1.1 streamed body (see [STREAM_MIN]): most bytes given to Dart and
+/// not acked. Then Rust stops reading the socket, so a connection holds at
+/// most this much of a body. Same as the HTTP/2 stream window.
+const BODY_WINDOW: usize = 1 << 20;
+/// Request flag bit 4: the body comes in parts (BODY_PART, BODY_END).
+const FLAG_STREAMED: u32 = 16;
 /// The longest body or idle timeout (a year). Longer is cut to this.
 const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Most headers of one request. More gets 431.
@@ -672,9 +684,26 @@ struct BodyRead {
     /// when the last body bytes came
     last: Instant,
     slot: Slot,
+    /// a big body: it streams once its record is in Dart's buffer
+    big: bool,
+    /// it streams: the request id. Dart has the record, `data` holds the
+    /// bytes not given to Dart yet.
+    id: Option<u64>,
+    /// streamed bytes Dart has not acked
+    owed: usize,
+    /// BODY_END went to Dart: the rest of the body is dropped
+    told: bool,
+    /// the client waits for `100 Continue` and the body streams: it goes
+    /// out when Dart first reads the body (its first BODY_ACK)
+    cont: bool,
 }
 
 impl BodyRead {
+    /// It streams and Dart has [BODY_WINDOW] not acked: read no more now.
+    fn full(&self) -> bool {
+        self.id.is_some() && !self.told && self.owed + self.data.len() >= BODY_WINDOW
+    }
+
     /// Takes the body bytes of `buf[*pos..]` and moves `*pos` past them.
     /// `buf` is the read buffer, so parts of it may come in many calls.
     fn feed(&mut self, buf: &[u8], pos: &mut usize) -> Feed {
@@ -690,16 +719,27 @@ impl BodyRead {
                         Some(Chunk::Data(n)) => n,
                         _ => b.left,
                     };
-                    let k = want.min(avail.len());
+                    let mut k = want.min(avail.len());
+                    if b.id.is_some() && !b.told {
+                        // a streamed body: only what fits in the window
+                        k = k.min(BODY_WINDOW.saturating_sub(b.owed + b.data.len()));
+                        if k == 0 && want > 0 && !avail.is_empty() {
+                            return Feed::More;
+                        }
+                    }
                     if k > 0 {
                         b.seen += k;
                         if b.seen > b.max {
-                            if b.seen > b.max.saturating_add(DRAIN_MAX) {
+                            // Dart has a streamed body: it fails now
+                            if b.id.is_some() || b.seen > b.max.saturating_add(DRAIN_MAX) {
                                 return Feed::Fail(413);
                             }
-                            b.too_big = true;
+                            if !b.too_big {
+                                b.too_big = true;
+                                b.data = Vec::new(); // dropped, so free it now
+                            }
                         }
-                        if !b.too_big {
+                        if !b.too_big && !b.told {
                             b.data.extend_from_slice(&avail[..k]);
                         }
                         *pos += k;
@@ -971,6 +1011,9 @@ struct Limits {
     /// default) and its tokens back per second (see h2/mod.rs)
     reset_burst: u32,
     reset_rate: f64,
+    /// a big body streams to Dart (see [STREAM_MIN]). Off: it is read
+    /// whole first, as before (see `dox_stream_bodies`)
+    stream: bool,
 }
 
 /// How to write the head of an answer.
@@ -1461,9 +1504,40 @@ impl Conn {
         !self.slots.is_empty() || self.h2.as_ref().is_some_and(|h| h.open() > 0)
     }
 
+    /// true when the answer of slot `i` is the last one of a closing
+    /// connection. A body that is still read belongs to a next request
+    /// (more may follow), but a streamed body belongs to the last slot.
+    ///
+    /// Also true when the body of slot `i` still waits for its `100
+    /// Continue`: the client may not send it at all, so the connection can
+    /// not know where the next request starts (as Go's net/http).
+    fn last_answer(&self, i: usize) -> bool {
+        let no_go = self
+            .body
+            .as_ref()
+            .is_some_and(|b| b.cont && b.id.is_some_and(|id| self.slot(id as u32) == Some(i)));
+        no_go
+            || (self.closing
+                && i + 1 == self.slots.len()
+                && self.body.as_ref().is_none_or(|b| b.id.is_some()))
+    }
+
+    /// true when a streamed body is open and has window room. It reads on
+    /// even when the answers are over [MAX_PENDING]: a handler may write
+    /// first, and the client reads only after its upload. The window keeps
+    /// the memory bounded, and no next request is parsed (`can_parse`).
+    fn reads_body(&self) -> bool {
+        self.body
+            .as_ref()
+            .is_some_and(|b| b.id.is_some() && !b.full())
+    }
+
     /// true when it may read and parse more requests now
     fn can_parse(&self) -> bool {
-        self.slots.len() < MAX_INFLIGHT && !self.upgrading && self.pending() < MAX_PENDING
+        self.slots.len() < MAX_INFLIGHT
+            && !self.upgrading
+            && self.pending() < MAX_PENDING
+            && !self.body.as_ref().is_some_and(|b| b.full())
     }
 
     /// Reads what the socket has. False on a socket error.
@@ -1752,14 +1826,16 @@ impl Conn {
         self.sniff = false;
         self.rpos += PREFACE.len();
         let max = (lim.body, lim.multipart);
-        self.h2 = Some(H2::new(
+        let mut h2 = H2::new(
             idx,
             self.peer,
             lim.max_streams,
             max,
             (lim.reset_burst, lim.reset_rate),
             &mut self.wbuf,
-        ));
+        );
+        h2.stream_big = lim.stream;
+        self.h2 = Some(h2);
         false
     }
 
@@ -1810,6 +1886,7 @@ impl Conn {
         lim: &Limits,
         date: &[u8],
         now: Instant,
+        msgs: &mut Msgs,
     ) -> Result<(), usize> {
         // TLS: the handshake picks the protocol (ALPN), not the first bytes
         if let Some(h2) = self.tls.as_mut().and_then(|t| t.pick()) {
@@ -1873,18 +1950,53 @@ impl Conn {
             return Ok(());
         }
         loop {
-            if self.body.is_some() {
+            if let Some(b) = self.body.as_ref() {
+                if b.big && b.id.is_none() {
+                    self.start_stream(idx, inb, n, seq, now)?;
+                }
                 let before = self.rpos;
-                match self.feed() {
+                let fed = self.feed();
+                let b = self.body.as_mut().unwrap();
+                if self.rpos > before {
+                    b.last = now;
+                }
+                if let Some(id) = b.id
+                    && !b.data.is_empty()
+                {
+                    msgs.push(id, BODY_PART, 0, &b.data);
+                    b.owed += b.data.len();
+                    b.data.clear();
+                }
+                match fed {
                     Feed::More => {
-                        if self.rpos > before {
-                            self.body.as_mut().unwrap().last = now;
+                        if lim.stream
+                            && b.id.is_none()
+                            && b.chunk.is_some()
+                            && b.data.len() > STREAM_MIN
+                        {
+                            // a chunked body got big: it streams from now on
+                            b.big = true;
+                            continue;
                         }
+                        if b.full() {
+                            self.paused = true; // read on once Dart acks
+                        }
+                        break;
+                    }
+                    Feed::Fail(status) if b.id.is_some() => {
+                        self.stream_fail(status, date, msgs);
                         break;
                     }
                     Feed::Fail(status) => {
                         self.fail(status, date);
                         break;
+                    }
+                    Feed::Whole if b.id.is_some() => {
+                        if !b.told {
+                            msgs.push(b.id.unwrap(), BODY_END, 0, b"");
+                        }
+                        self.body = None;
+                        self.pump(); // a closing connection with no answer due shuts
                     }
                     Feed::Whole => {
                         let b = self.body.as_mut().unwrap();
@@ -1941,7 +2053,11 @@ impl Conn {
                 Step::Body(used, body, go_on) => {
                     self.rpos += used;
                     self.body = Some(body);
-                    if go_on && self.slots.is_empty() {
+                    if go_on && self.body.as_ref().is_some_and(|b| b.big) {
+                        // a streamed body: the go waits until Dart reads
+                        // it, so a 404 never makes the client upload it
+                        self.body.as_mut().unwrap().cont = true;
+                    } else if go_on && self.slots.is_empty() {
                         // ponytail: only when no earlier answer is due, so
                         // it never goes in the middle of one. Else the
                         // client sends the body after its own wait.
@@ -1960,15 +2076,110 @@ impl Conn {
             // the client closed in the middle of a request
             self.rpos = self.rlen;
         }
-        if self.eof && self.body.is_some() {
+        if self.eof
+            && self.body.as_ref().is_some_and(|b| !b.full())
+            && let Some(b) = self.body.take()
+        {
             // the client closed in the middle of a body (or of a chunk
-            // line): it can not end and no handler has seen the request.
-            // Drop it and its bytes (they are no next request), so the
-            // connection closes now, not after `bodyTimeout`.
-            self.body = None;
+            // line): it can not end. Drop it and its bytes (they are no
+            // next request), so the connection closes now, not after
+            // `bodyTimeout`. A streamed body fails for Dart. A full window
+            // waits: the rest of the body may still be in `rbuf`.
+            if let Some(id) = b.id.filter(|_| !b.told) {
+                msgs.push(id, BODY_END, 1, b"");
+            }
             self.rpos = self.rlen;
         }
         Ok(())
+    }
+
+    /// A big body: its record (flag bit 4, no body) goes to Dart now, and
+    /// its slot waits for the answer. Err(size): no room in `inb`.
+    fn start_stream(
+        &mut self,
+        idx: usize,
+        inb: &mut [u8],
+        n: &mut usize,
+        seq: &mut u32,
+        now: Instant,
+    ) -> Result<(), usize> {
+        let b = self.body.as_mut().unwrap();
+        let size = b.rec.len();
+        if inb.len() - *n < size {
+            return Err(size);
+        }
+        let id = ((idx as u64) << 32) | u64::from(*seq);
+        let out = &mut inb[*n..*n + size];
+        out.copy_from_slice(&b.rec);
+        out[0..8].copy_from_slice(&id.to_le_bytes());
+        let flags = rd32(out, 8) as u32 | FLAG_STREAMED;
+        out[8..12].copy_from_slice(&flags.to_le_bytes());
+        *n += size;
+        b.rec = Vec::new();
+        b.id = Some(id);
+        let mut slot = std::mem::take(&mut b.slot);
+        slot.seq = *seq;
+        *seq = seq.wrapping_add(1);
+        self.closing |= slot.close;
+        self.slots.push_back(slot);
+        self.since = now;
+        Ok(())
+    }
+
+    /// A streamed body failed (too big, or no bytes for the body
+    /// timeout). Dart gets BODY_END 1. Its request gets `status` when Dart
+    /// did not answer yet. The connection closes: the rest of the body
+    /// can not be framed.
+    fn stream_fail(&mut self, status: u16, date: &[u8], msgs: &mut Msgs) {
+        let Some(b) = self.body.take() else {
+            return;
+        };
+        let Some(id) = b.id else {
+            return self.fail(status, date);
+        };
+        if !b.told {
+            msgs.push(id, BODY_END, 1, b"");
+        }
+        self.rpos = self.rlen;
+        self.closing = true;
+        if let Some(i) = self.slot(id as u32) {
+            let s = &mut self.slots[i];
+            s.close = true;
+            if !s.answered {
+                // Dart's answer comes too late: it finds no request
+                s.answered = true;
+                s.done = true;
+                let mut way = Way::of(s);
+                way.close = true;
+                let mut out = Vec::new();
+                render(&mut out, status, b"", b"", date, way);
+                self.put(i, &out, 0);
+            }
+        }
+        // no slot: its answer is out, the connection closes now
+        self.pump();
+    }
+
+    /// The answer of the request whose body streams is all done (a whole
+    /// answer, the end of a streamed answer or of a file). The rest of the
+    /// body is not needed: BODY_END 2, and the rest is dropped as it
+    /// comes. Not at the head of the answer: a handler that flushes first
+    /// and reads after must get all of the body. The connection stays
+    /// usable: the body's framing is known, and the client sees the
+    /// answer, not a reset in the middle of its upload.
+    fn answered(&mut self, msgs: &mut Msgs) {
+        if let Some(b) = self.body.as_mut()
+            && let Some(id) = b.id
+            && !b.told
+            && self.slot(id as u32).is_none_or(|i| self.slots[i].done)
+        {
+            let b = self.body.as_mut().unwrap();
+            b.told = true;
+            b.cont = false; // answered: the go never comes
+            b.data = Vec::new();
+            b.owed = 0;
+            msgs.push(id, BODY_END, 2, b"");
+        }
     }
 }
 
@@ -2167,9 +2378,11 @@ fn parse_one(
         &peer[..16],
     );
     write_names(&mut rec[REQ_HEAD..], method, target, req.headers);
+    // a big body streams: Dart routes the request before its body is read
+    let big = lim.stream && !chunked && clen > STREAM_MIN && clen <= max;
     let body = BodyRead {
         rec,
-        data: Vec::with_capacity(if chunked {
+        data: Vec::with_capacity(if chunked || big || clen > max {
             0
         } else {
             clen.min(MAX_RESERVE).min(max)
@@ -2178,10 +2391,16 @@ fn parse_one(
         chunk: chunked.then_some(Chunk::Size),
         max,
         seen: 0,
-        too_big: false,
+        // too big from the start: no byte of it is kept
+        too_big: clen > max,
         whole: false,
         last: now,
         slot,
+        big,
+        id: None,
+        owed: 0,
+        told: false,
+        cont: false,
     };
     let more = data.len() < head + clen || chunked;
     Step::Body(head, Box::new(body), expect && more)
@@ -2489,6 +2708,11 @@ impl Core {
         };
         let _ = self.poll.registry().deregister(&mut c.sock);
         self.wpool.keep(std::mem::take(&mut c.wbuf));
+        if let Some(b) = &c.body
+            && let Some(id) = b.id.filter(|_| !b.told)
+        {
+            self.msgs.push(id, BODY_END, 1, b"");
+        }
         for s in &c.slots {
             if let Some(f) = &s.file {
                 // the file closes with the connection
@@ -2578,7 +2802,7 @@ impl Core {
             match c.due(&limits) {
                 Some((at, what)) if at <= now => match what {
                     Due::Body => {
-                        c.fail(408, &self.date.1);
+                        c.stream_fail(408, &self.date.1, &mut self.msgs);
                         self.service(idx);
                     }
                     // HTTP/2 idle: GOAWAY NO_ERROR, then close once it is
@@ -2847,6 +3071,7 @@ impl Core {
                 break;
             }
         }
+        c.answered(&mut self.msgs); // its answer may be done now
         if c.held.any() || file_read(c) > c.turn_read {
             c.held.set(c.pending());
         }
@@ -2859,13 +3084,24 @@ impl Core {
         let wrote = c.written > written;
         if let Some(h2) = c.h2.as_mut() {
             h2.stall_mark(now);
-            for (seq, kind, code, data) in h2.to_dart.drain(..) {
+            // a request record that waits for room in `inb` goes first: a
+            // body part of it (`go_big`) must never reach Dart before it.
+            // The next `parse` puts it in `inb`, then this runs again.
+            let keep = if h2.held.is_none() {
+                0
+            } else {
+                h2.to_dart.len()
+            };
+            for (seq, kind, code, data) in h2.to_dart.drain(keep..) {
                 let id = ((idx as u64) << 32) | u64::from(seq);
                 self.msgs.push(id, kind, code, &data);
             }
-            for seq in h2.gone.drain(..) {
-                let id = ((idx as u64) << 32) | u64::from(seq);
-                self.msgs.push(id, REQUEST_GONE, 0, b"");
+            // REQUEST_GONE of a held request waits for its record too
+            if h2.held.is_none() {
+                for seq in h2.gone.drain(..) {
+                    let id = ((idx as u64) << 32) | u64::from(seq);
+                    self.msgs.push(id, REQUEST_GONE, 0, b"");
+                }
             }
             for (sid, code) in h2.files_done.drain(..) {
                 self.msgs.push(sid, STREAM_GONE, code, b"");
@@ -2926,7 +3162,14 @@ impl Core {
             return self.service(idx);
         }
         let mut go_on = false;
-        if c.paused && c.can_parse() && !c.closing && c.linger.is_none() && !c.live_ws() {
+        // a closing connection still reads the body of its last request
+        let reads = !c.closing || c.body.is_some();
+        if c.paused
+            && (c.can_parse() || c.reads_body())
+            && reads
+            && c.linger.is_none()
+            && !c.live_ws()
+        {
             c.paused = false;
             go_on = true;
         }
@@ -3221,7 +3464,7 @@ impl Core {
         };
         let c = &mut self.conns[idx];
         // the last answer of a closing connection (eg. a shutdown) says so
-        let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
+        let last = c.last_answer(i);
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
@@ -3448,7 +3691,7 @@ impl Core {
             src.unload(); // as for HTTP/2 above
         }
         // as for kind 0: the last answer of a closing connection says so
-        let last = c.closing && i + 1 == c.slots.len() && c.body.is_none();
+        let last = c.last_answer(i);
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
@@ -3496,14 +3739,40 @@ impl Core {
         }
     }
 
-    /// HTTP/2: Dart consumed `n` bytes of the streamed body of request `id`
+    /// Dart consumed `n` bytes of the streamed body of request `id`
     /// (BODY_ACK).
     fn body_ack(&mut self, id: u64, n: u64) {
         let idx = (id >> 32) as usize;
-        if let Some(c) = self.conns.get_mut(idx)
-            && let Some(h2) = c.h2.as_mut()
-        {
-            h2.ack(id as u32, n, &mut c.wbuf);
+        let Some(c) = self.conns.get_mut(idx) else {
+            return;
+        };
+        if let Some(h2) = c.h2.as_mut() {
+            h2.ack(id as u32, n, self.now, &mut c.wbuf);
+            self.touch(idx);
+            return;
+        }
+        let Some(b) = c.body.as_mut().filter(|b| b.id == Some(id)) else {
+            return;
+        };
+        let go = std::mem::take(&mut b.cont) && !b.told;
+        if go {
+            b.last = self.now; // the body timeout starts now
+        }
+        let full = b.full();
+        b.owed -= usize::try_from(n).unwrap_or(usize::MAX).min(b.owed);
+        if full && !b.full() {
+            // the client waited for Dart, not Dart for it: the body
+            // timeout starts again. `service` reads on.
+            b.last = self.now;
+            self.touch(idx);
+            self.arm_timer(idx);
+        }
+        // Dart reads the body: the go for the client. Only when its
+        // request is the only one in line and not answered, so it never
+        // goes in the middle of an answer.
+        let c = &mut self.conns[idx];
+        if go && c.slots.len() == 1 && !c.slots[0].answered {
+            c.wbuf.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
             self.touch(idx);
         }
     }
@@ -3801,6 +4070,13 @@ impl Core {
                 }
                 continue;
             }
+            if c.body.as_ref().is_some_and(|b| b.full()) {
+                // Dart has a window of the body: read on once it acks
+                c.queued = false;
+                c.paused = true;
+                self.ready.pop_front();
+                continue;
+            }
             // only the first step of a handshake signs: the server's first
             // flight is not sent yet. The turn that brings the client's
             // Finished (often with the first request) is cheap and is
@@ -3828,7 +4104,7 @@ impl Core {
                 continue;
             }
             let (seq, lim, date, now) = (&mut self.seq, &self.limits, &self.date.1, self.now);
-            let res = c.parse(idx, inb, &mut n, seq, lim, date, now);
+            let res = c.parse(idx, inb, &mut n, seq, lim, date, now, &mut self.msgs);
             c.give_back(&mut self.scratch, lent);
             if let Err(size) = res {
                 // stays in the queue for the next call
@@ -3974,8 +4250,12 @@ impl Conn {
         if let Some(t) = self.ws.as_ref().and_then(|w| w.closing) {
             return Some((t + CLOSE_WAIT, Due::Ws));
         }
+        // no body timeout while Rust waits for Dart's acks, or for Dart to
+        // read the body (the client waits for `100 Continue`)
         if let Some(b) = &self.body
             && !b.whole
+            && !b.full()
+            && !b.cont
         {
             return Some((b.last + limits.timeout, Due::Body));
         }
@@ -4060,6 +4340,7 @@ fn limits_of(
         max_streams: max_streams.clamp(0, i64::from(u32::MAX)) as u32,
         reset_burst: reset_burst.clamp(0, i64::from(u32::MAX)) as u32,
         reset_rate: reset_rate.max(0) as f64,
+        stream: false,
     }
 }
 
@@ -4462,6 +4743,19 @@ pub unsafe extern "C" fn dox_shutdown(handle: i64) {
     }
     // the lingering closes have timers: the helper must wake for them
     s.set_due(core.next_timer());
+}
+
+/// Turns the streaming of big request bodies on or off (see [STREAM_MIN]).
+/// Off (the default of `dox_bind`): each body is read whole before Dart
+/// gets the request, as before. Call it right after `dox_bind`, before
+/// the first `dox_run`.
+///
+/// # Safety
+/// `handle` must come from `dox_bind` and not be unbound.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dox_stream_bodies(handle: i64, on: bool) {
+    let s = unsafe { &*(handle as *const Native) };
+    s.core.lock().unwrap().limits.stream = on;
 }
 
 /// Stops a server, closes its sockets and frees the handle.
@@ -4929,7 +5223,9 @@ pub mod fuzz {
                         Some(n) => assert!(b.chunk.is_none() && b.left == n),
                         None => assert!(b.chunk == Some(Chunk::Size)),
                     }
-                    assert!(b.data.is_empty() && b.seen == 0 && !b.whole && !b.too_big);
+                    assert!(b.data.is_empty() && b.seen == 0 && !b.whole);
+                    // a length over the limit keeps no bytes from the start
+                    assert_eq!(b.too_big, len.is_some_and(|n| n > b.max));
                     // `100 Continue` only when the client waits for it
                     assert_eq!(go_on, want.expect && (len.is_none() || !whole));
                     let (rec, rl) = decode(&b.rec);
@@ -5062,7 +5358,16 @@ pub mod fuzz {
                 if c.closing && c.body.is_none() {
                     // nothing is parsed after a fail or a close
                     let mut n = 0;
-                    let r = c.parse(1, &mut [0; 64], &mut n, &mut seq, lim, b"", now);
+                    let r = c.parse(
+                        1,
+                        &mut [0; 64],
+                        &mut n,
+                        &mut seq,
+                        lim,
+                        b"",
+                        now,
+                        &mut Msgs::default(),
+                    );
                     assert!(r.is_ok() && n == 0 && c.slots.iter().all(|s| s.done));
                     // `fill` drops what a closing connection sends
                     c.rpos = c.rlen;
@@ -5073,7 +5378,16 @@ pub mod fuzz {
                 need = 0;
                 let mut inb = vec![0u8; room];
                 let mut n = 0;
-                let res = c.parse(1, &mut inb, &mut n, &mut seq, lim, b"", now);
+                let res = c.parse(
+                    1,
+                    &mut inb,
+                    &mut n,
+                    &mut seq,
+                    lim,
+                    b"",
+                    now,
+                    &mut Msgs::default(),
+                );
                 assert!(c.rpos <= c.rlen && c.rlen <= c.rbuf.len());
                 let mut p = 0;
                 let mut upgrade = false;
@@ -5340,7 +5654,7 @@ pub mod fuzz {
         stream: &[u8],
         cuts: &[usize],
         small: usize,
-        max: usize,
+        (max, big): (usize, bool),
         answer: Option<usize>,
     ) -> H2Seen {
         let lim = Limits {
@@ -5348,6 +5662,7 @@ pub mod fuzz {
             max_streams: 8,
             body: max,
             multipart: 2 * max,
+            stream: big,
             ..default_limits()
         };
         let now = Instant::now();
@@ -5404,7 +5719,16 @@ pub mod fuzz {
                 need = 0;
                 let mut inb = vec![0u8; room];
                 let mut n = 0;
-                let res = c.parse(1, &mut inb, &mut n, &mut seq, &lim, date, now);
+                let res = c.parse(
+                    1,
+                    &mut inb,
+                    &mut n,
+                    &mut seq,
+                    &lim,
+                    date,
+                    now,
+                    &mut Msgs::default(),
+                );
                 assert!(c.rpos <= c.rlen && c.rlen <= c.rbuf.len());
                 let mut p = 0;
                 while p < n {
@@ -5461,7 +5785,7 @@ pub mod fuzz {
                         } else {
                             assert!(kind == crate::BODY_PART && !data.is_empty() && code == 0);
                             if answer.is_some() {
-                                h2.ack(seq, data.len() as u64, &mut c.wbuf);
+                                h2.ack(seq, data.len() as u64, now, &mut c.wbuf);
                             }
                         }
                         seen.body.push((seq, kind, code, data));
@@ -5698,6 +6022,8 @@ pub mod fuzz {
         stream.extend_from_slice(rest);
         let big = REQ_HEAD + 4 * stream.len() + MAX_HEAD;
         let max = usize::from(*size) * 256;
+        // bit 1 of the seed: big bodies stream (see STREAM_MIN)
+        let max = (max, seed & 2 != 0);
         let want = drive_h2(&stream, &[stream.len()], big, max, None);
         check_h2_out(&want.out);
         let mut cuts = Vec::new();
