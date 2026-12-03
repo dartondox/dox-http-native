@@ -299,7 +299,7 @@ same repository, follows.)
 LICENSE: the same text as LICENSE of alloc-no-stdlib 3.0.0 above.
 
 -------------------------------------------------------------------------------
-brotli-decompressor 6.3.2
+brotli-decompressor 6.4.0
 License: BSD-3-Clause/MIT
 Source: https://github.com/dropbox/rust-brotli-decompressor
 -------------------------------------------------------------------------------
