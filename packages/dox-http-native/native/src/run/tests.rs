@@ -4976,8 +4976,25 @@ fn big_body_continue_goes_when_dart_reads() {
     ans(&mut out, rec.id, 404, 0, b"", b"no");
     ans(&mut out, rec.id, 0, 10, b"", &0u64.to_le_bytes());
     core.run(&out, &mut inb, 1000).unwrap();
-    assert!(expect_head(&mut s, b"HTTP/1.1 404"));
-    assert!(!expect_head(&mut s, GO), "no go after the answer");
+    // the client may never send the body: the answer says close, and
+    // the connection closes (no next request is read as body bytes)
+    s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let (mut text, mut buf) = (Vec::new(), [0u8; 4096]);
+    let stop = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < stop, "the connection closes");
+        let _ = core.run(&[], &mut inb, 10);
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => text.extend_from_slice(&buf[..k]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(_) => {}
+        }
+    }
+    let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 404"), "{text:?}");
+    assert!(text.contains("connection: close"), "{text:?}");
+    assert!(!text.contains("100 continue"), "no go after the answer");
 }
 
 /// A drain (`closing`) that starts while a streamed body is read: the

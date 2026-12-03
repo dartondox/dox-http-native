@@ -1507,10 +1507,19 @@ impl Conn {
     /// true when the answer of slot `i` is the last one of a closing
     /// connection. A body that is still read belongs to a next request
     /// (more may follow), but a streamed body belongs to the last slot.
+    ///
+    /// Also true when the body of slot `i` still waits for its `100
+    /// Continue`: the client may not send it at all, so the connection can
+    /// not know where the next request starts (as Go's net/http).
     fn last_answer(&self, i: usize) -> bool {
-        self.closing
-            && i + 1 == self.slots.len()
-            && self.body.as_ref().is_none_or(|b| b.id.is_some())
+        let no_go = self
+            .body
+            .as_ref()
+            .is_some_and(|b| b.cont && b.id.is_some_and(|id| self.slot(id as u32) == Some(i)));
+        no_go
+            || (self.closing
+                && i + 1 == self.slots.len()
+                && self.body.as_ref().is_none_or(|b| b.id.is_some()))
     }
 
     /// true when a streamed body is open and has window room. It reads on
