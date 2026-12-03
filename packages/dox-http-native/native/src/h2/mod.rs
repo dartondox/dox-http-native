@@ -1502,9 +1502,20 @@ impl H2 {
         {
             return false;
         }
+        // a frame that would fail (padding, a window, the length) goes the
+        // streamed way: then Dart sees the record and its failed end, the
+        // same as when the frame comes in a later read
+        let conn_window = self.recv;
         let Some(r) = self.streams.get_mut(&h.id).and_then(|s| s.recv.as_mut()) else {
             return false;
         };
+        if h.flags & frame::PADDED != 0
+            || h.len as i64 > conn_window
+            || h.len as i64 > r.window
+            || r.length.is_some_and(|l| l != h.len as u64)
+        {
+            return false;
+        }
         // no body limit for gRPC: a frame bigger than the limit streams.
         // So does one that the cap of buffered bodies would refuse: a
         // streamed body never counts against it.
