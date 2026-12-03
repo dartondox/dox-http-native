@@ -363,9 +363,17 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
     _parts.close();
   }
 
-  bool get _isGrpc =>
-      _http2 &&
-      (headers.value('content-type') ?? '').startsWith('application/grpc');
+  /// as Rust: the last `content-type`, `application/grpc` in any case,
+  /// then the end, `+` or `;` (not `application/grpc-web`)
+  bool get _isGrpc {
+    if (!_http2) return false;
+    String type = (headers['content-type']?.last ?? '').toLowerCase();
+    const String grpc = 'application/grpc';
+    return type.startsWith(grpc) &&
+        (type.length == grpc.length ||
+            type[grpc.length] == '+' ||
+            type[grpc.length] == ';');
+  }
 
   /// In a microtask: the listener's code does not run inside `listen` or
   /// inside the message loop of the server.

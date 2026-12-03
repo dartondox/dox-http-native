@@ -2346,7 +2346,7 @@ fn parse_one(
     let big = lim.stream && !chunked && clen > STREAM_MIN && clen <= max;
     let body = BodyRead {
         rec,
-        data: Vec::with_capacity(if chunked || big {
+        data: Vec::with_capacity(if chunked || big || clen > max {
             0
         } else {
             clen.min(MAX_RESERVE).min(max)
@@ -3047,7 +3047,15 @@ impl Core {
         let wrote = c.written > written;
         if let Some(h2) = c.h2.as_mut() {
             h2.stall_mark(now);
-            for (seq, kind, code, data) in h2.to_dart.drain(..) {
+            // a request record that waits for room in `inb` goes first: a
+            // body part of it (`go_big`) must never reach Dart before it.
+            // The next `parse` puts it in `inb`, then this runs again.
+            let keep = if h2.held.is_none() {
+                0
+            } else {
+                h2.to_dart.len()
+            };
+            for (seq, kind, code, data) in h2.to_dart.drain(keep..) {
                 let id = ((idx as u64) << 32) | u64::from(seq);
                 self.msgs.push(id, kind, code, &data);
             }

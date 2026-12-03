@@ -4843,3 +4843,85 @@ fn a_half_close_after_a_whole_body_keeps_the_body() {
     ans(&mut out, rec.id, 0, 10, b"", &10_000u64.to_le_bytes());
     assert_eq!(read_body(&mut core, &mut inb, out, parts), (len, Some(0)));
 }
+
+/// HTTP/2, a body with no length: `go_big` makes the record and the first
+/// part in one step. When the record finds no room in `inb`, a service of
+/// the connection (an answer, an ack or a timer) and then a turn of
+/// messages only must not give Dart that part before its record: Dart
+/// would drop it, and its bytes would be lost.
+#[test]
+fn http2_first_part_never_comes_before_its_record() {
+    use crate::h2::frame;
+    use crate::h2::hpack::encode_field;
+    let (mut core, port) = new_core(big_limits());
+    let mut req = PREFACE.to_vec();
+    frame::write(&mut req, frame::SETTINGS, 0, 0, b"");
+    let mut block = Vec::new();
+    for (n, v) in [(":method", "POST"), (":scheme", "http"), (":path", "/up")] {
+        encode_field(n.as_bytes(), v.as_bytes(), &mut block);
+    }
+    frame::write_headers(&mut req, 1, &block, false, 16 * 1024);
+    let part = vec![3u8; 16 * 1024];
+    for _ in 0..5 {
+        frame::write(&mut req, frame::DATA, 0, 1, &part);
+    }
+    let sent = 5 * part.len();
+    let mut s = connect(port);
+    s.write_all(&req).unwrap();
+    // no room for the record
+    let mut small = vec![0u8; 8];
+    let stop = Instant::now() + Duration::from_secs(5);
+    let mut held = false;
+    while !held && Instant::now() < stop {
+        assert!(matches!(core.run(&[], &mut small, 1000), Ok(0) | Err(_)));
+        held = core
+            .conns
+            .iter()
+            .any(|(_, c)| c.h2.as_ref().is_some_and(|h| h.held.is_some()));
+    }
+    assert!(held, "the record waits for room");
+    let idx = core.conns.iter().next().unwrap().0;
+    core.service(idx); // eg. Dart answered another stream of it
+    core.msgs_left = true; // the next turn carries only messages
+    let mut inb = vec![0u8; 1 << 18];
+    let mut recs = Vec::new();
+    while Instant::now() < stop {
+        let n = core.run(&[], &mut inb, 1000).unwrap();
+        recs.extend(records(&inb[..n]));
+        let got: usize = recs
+            .iter()
+            .filter(|r| r.kind() == BODY_PART)
+            .map(|r| r.body.len())
+            .sum();
+        if got == sent {
+            break;
+        }
+    }
+    assert_eq!(recs[0].kind(), 0, "the record first");
+    assert!(recs[0].flags & 16 != 0);
+    let got: usize = recs
+        .iter()
+        .filter(|r| r.kind() == BODY_PART)
+        .map(|r| r.body.len())
+        .sum();
+    assert_eq!(got, sent, "no byte lost");
+}
+
+/// A `Content-Length` over the limit (read and dropped, then 413) keeps
+/// no byte and reserves no buffer for it, with streaming on or off.
+#[test]
+fn a_length_over_the_limit_reserves_nothing() {
+    for stream in [false, true] {
+        let lim = Limits {
+            body: 1000,
+            stream,
+            ..limits()
+        };
+        let head = b"POST / HTTP/1.1\r\ncontent-length: 2000\r\n\r\n";
+        let Step::Body(_, b, _) = parse_one(head, 1, &[0; 18], &mut [], 0, &lim, Instant::now())
+        else {
+            panic!("no body read");
+        };
+        assert!(b.too_big && b.data.capacity() == 0, "{stream}");
+    }
+}
