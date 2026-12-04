@@ -41,6 +41,20 @@ void handle(HttpRequest req) async {
         length = -1;
       }
       res.write('${(req as NativeRequest).isStreamed} $length');
+    case '/read-body':
+      // the whole body in one buffer: its length and a sum of its bytes
+      int max = int.parse(req.uri.queryParameters['max'] ?? '${8 << 20}');
+      try {
+        Uint8List body = await (req as NativeRequest).readBody(max: max);
+        int sum = 0;
+        for (int b in body) {
+          sum = (sum + b) & 0xffffff;
+        }
+        res.write('${req.isStreamed} ${body.length} $sum');
+      } on BodyTooLargeException {
+        res.statusCode = 413;
+        res.write('too large');
+      }
     case '/pipe':
       // the head goes out first, the body is read after: all of it comes
       res.write('read ');
@@ -1061,6 +1075,7 @@ void main() {
       // a small body always comes whole. A big one streams only when on.
       expect(await post('/streamed', 1000), '200 false 1000');
       expect(await post('/streamed', 64 * 1024), '200 false 65536');
+      expect(await post('/streamed', 1 << 20), '200 false ${1 << 20}');
       expect(await post('/streamed', 3 << 20), '200 $stream ${3 << 20}');
       expect(
         await post('/streamed', 3 << 20, chunked: true),
@@ -1073,6 +1088,33 @@ void main() {
       HttpClientResponse res = await req.close();
       List<int> back = <int>[for (List<int> c in await res.toList()) ...c];
       expect(back, data);
+      // readBody: the whole body in one buffer, streamed or not
+      int sumOf(int size) {
+        int sum = 0;
+        for (int i = 0; i < size; i++) {
+          sum = (sum + (i & 0xff)) & 0xffffff;
+        }
+        return sum;
+      }
+
+      for (int size in <int>[0, 1000, 1 << 20, 3 << 20]) {
+        expect(
+          await post('/read-body', size),
+          '200 ${stream && size > 1 << 20} $size ${sumOf(size)}',
+        );
+      }
+      expect(
+        await post('/read-body', 3 << 20, chunked: true),
+        '200 $stream ${3 << 20} ${sumOf(3 << 20)}',
+      );
+      // over its max: BodyTooLargeException, also with no length
+      expect(await post('/read-body?max=${2 << 20}', 3 << 20), '413 too large');
+      expect(
+        await post('/read-body?max=${2 << 20}', 3 << 20, chunked: true),
+        '413 too large',
+      );
+      // the connection goes on after it
+      expect(await post('/streamed', 1000), '200 false 1000');
       // the head of the answer first, then the body: all of it
       expect(await post('/pipe', 8 << 20), '200 read ${8 << 20}');
       // the answer is done before the body is read

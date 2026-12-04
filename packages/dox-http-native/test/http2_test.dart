@@ -444,6 +444,12 @@ void main() {
     );
     Completer<String> late = Completer<String>();
     on.listen((HttpRequest req) async {
+      if (req.uri.path == '/read') {
+        Uint8List body = await (req as NativeRequest).readBody(max: 4 << 20);
+        req.response.write('${req.isStreamed} ${body.length} ${body.last}');
+        await req.response.close();
+        return;
+      }
       if (req.uri.path == '/late') {
         // the answer is all sent first, then a read
         await req.response.close();
@@ -476,6 +482,10 @@ void main() {
     expect(await post(3 << 20), '200 true ${3 << 20}');
     expect(await post(5 << 20), startsWith('413'));
     expect(await post(10), '200 false 10');
+    // readBody: one buffer, the same bytes
+    List<int> big = bytes(3 << 20);
+    Answer r = await request(h, '/read', method: 'POST', body: big);
+    expect(utf8.decode(r.body), 'true ${3 << 20} ${big.last}');
     // a big body cut by the answer: the read fails, it never looks whole
     Answer a = await request(h, '/late', method: 'POST', body: bytes(3 << 20));
     expect(a.status, 200);

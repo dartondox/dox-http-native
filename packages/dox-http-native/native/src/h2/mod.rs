@@ -945,6 +945,7 @@ impl H2 {
         {
             return Ok(()); // this stream was the biggest: it is reset
         }
+        let cap = self.buffered_cap();
         let s = self.streams.get_mut(&id).expect("an open stream");
         let Some(r) = s.recv.as_mut() else {
             // the request is whole: no more DATA (RFC 9113 5.1)
@@ -1005,15 +1006,9 @@ impl H2 {
             self.drop_stream(id);
             return Ok(());
         }
-        // all bodies of the connection together: BODY_STREAMS_CAP full-size
-        // uploads at once. Dart has not seen this request, so the client
+        // all bodies of the connection together (see `buffered_cap`). Dart has not seen this request, so the client
         // may retry it.
-        if self.buffered + data.len()
-            > self
-                .max_body
-                .max(self.max_multipart)
-                .saturating_mul(BODY_STREAMS_CAP)
-        {
+        if self.buffered + data.len() > cap {
             self.spend()?;
             self.reset(out, id, frame::REFUSED_STREAM);
             return Ok(());
@@ -1506,6 +1501,7 @@ impl H2 {
         // streamed way: then Dart sees the record and its failed end, the
         // same as when the frame comes in a later read
         let conn_window = self.recv;
+        let cap = self.buffered_cap();
         let Some(r) = self.streams.get_mut(&h.id).and_then(|s| s.recv.as_mut()) else {
             return false;
         };
@@ -1519,10 +1515,6 @@ impl H2 {
         // no body limit for gRPC: a frame bigger than the limit streams.
         // So does one that the cap of buffered bodies would refuse: a
         // streamed body never counts against it.
-        let cap = self
-            .max_body
-            .max(self.max_multipart)
-            .saturating_mul(BODY_STREAMS_CAP);
         if !r.streamed || r.big || r.taken > 0 || h.len > r.max || self.buffered + h.len > cap {
             return false;
         }
@@ -1538,6 +1530,23 @@ impl H2 {
         // sees it
         *dropped = true;
         false
+    }
+
+    /// The most bytes of bodies that are not streamed yet that the
+    /// connection holds at once. With big bodies streamed, each of them
+    /// is at most STREAM_MIN, but `max_streams` of them would be
+    /// `max_streams` MiB: so they share UNACKED_CAP, the same as the
+    /// streamed bodies.
+    fn buffered_cap(&self) -> usize {
+        let cap = self
+            .max_body
+            .max(self.max_multipart)
+            .saturating_mul(BODY_STREAMS_CAP);
+        if self.stream_big {
+            cap.min(UNACKED_CAP as usize)
+        } else {
+            cap
+        }
     }
 
     /// Dart consumed `n` bytes of the streamed body of request `seq`

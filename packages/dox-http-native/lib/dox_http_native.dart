@@ -6,7 +6,7 @@ library;
 export 'src/aes_gcm.dart' show AesGcm;
 export 'src/file.dart' show NativeFile;
 export 'src/headers.dart' show HeaderLines, NativeHeaders;
-export 'src/request.dart' show NativeRequest;
+export 'src/request.dart' show BodyTooLargeException, NativeRequest;
 export 'src/response.dart' show NativeResponse;
 export 'src/server.dart' show NativeHttpServer;
 export 'src/tls.dart' show TlsOptions;

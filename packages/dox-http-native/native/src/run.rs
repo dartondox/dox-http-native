@@ -136,6 +136,10 @@ const WPOOL_BYTES: usize = 1 << 20;
 const BODY_WINDOW: usize = 1 << 20;
 /// Request flag bit 4: the body comes in parts (BODY_PART, BODY_END).
 const FLAG_STREAMED: u32 = 16;
+/// A streamed body part of this size or more goes to Dart as native
+/// memory (see [Msgs::push_owned]). Smaller parts are copied: a native
+/// buffer costs Dart a finalizer.
+const PART_EXTERNAL_MIN: usize = 4 * 1024;
 /// The longest body or idle timeout (a year). Longer is cut to this.
 const MAX_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Most headers of one request. More gets 431.
@@ -1288,6 +1292,32 @@ impl Msgs {
         self.buf.extend_from_slice(body);
     }
 
+    /// Like [Msgs::push], but takes the bytes: a body part of
+    /// [PART_EXTERNAL_MIN] or more goes to Dart as native memory, with no
+    /// copy, so it takes 24 bytes of `inb` and not its length. Else many
+    /// parts of big streamed bodies filled `inb` and went to Dart a few per
+    /// call.
+    fn push_owned(&mut self, id: u64, kind: u32, code: u16, data: Vec<u8>) {
+        if data.len() < PART_EXTERNAL_MIN {
+            return self.push(id, kind, code, &data);
+        }
+        let body = external(data);
+        let at = self.buf.len();
+        self.buf.resize(at + REQ_HEAD, 0);
+        write_head(
+            &mut self.buf[at..],
+            id,
+            (kind << 8) | 4,
+            0,
+            0,
+            0,
+            body.len(),
+            code.to_le_bytes(),
+            &[0; 16],
+        );
+        self.buf.extend_from_slice(&body);
+    }
+
     /// A WebSocket message or close for Dart.
     fn ws(&mut self, id: u64, kind: u32, code: u16, data: &[u8]) {
         if kind != WS_CLOSED {
@@ -1963,9 +1993,14 @@ impl Conn {
                 if let Some(id) = b.id
                     && !b.data.is_empty()
                 {
-                    msgs.push(id, BODY_PART, 0, &b.data);
                     b.owed += b.data.len();
-                    b.data.clear();
+                    if b.data.len() < PART_EXTERNAL_MIN {
+                        // copied: the buffer stays for the next reads
+                        msgs.push(id, BODY_PART, 0, &b.data);
+                        b.data.clear();
+                    } else {
+                        msgs.push_owned(id, BODY_PART, 0, std::mem::take(&mut b.data));
+                    }
                 }
                 match fed {
                     Feed::More => {
@@ -2730,7 +2765,8 @@ impl Core {
             let base = (idx as u64) << 32;
             // the body parts first, then the end of the bodies that were cut
             for (seq, kind, code, data) in h2.to_dart.drain(..) {
-                self.msgs.push(base | u64::from(seq), kind, code, &data);
+                self.msgs
+                    .push_owned(base | u64::from(seq), kind, code, data);
             }
             for seq in h2.streaming() {
                 self.msgs.push(base | u64::from(seq), BODY_END, 1, b"");
@@ -3094,7 +3130,7 @@ impl Core {
             };
             for (seq, kind, code, data) in h2.to_dart.drain(keep..) {
                 let id = ((idx as u64) << 32) | u64::from(seq);
-                self.msgs.push(id, kind, code, &data);
+                self.msgs.push_owned(id, kind, code, data);
             }
             // REQUEST_GONE of a held request waits for its record too
             if h2.held.is_none() {
