@@ -3689,9 +3689,11 @@ fn file_answers_http2_are_bounded_per_connection() {
     let (mut core, port) = new_core(limits());
     let mut inb = vec![0u8; 1 << 18];
     let mut s = connect(port);
-    // a small receive buffer, so the socket fills soon
+    // a small receive buffer, so the socket fills soon. Not smaller than
+    // the loopback MSS (64 KiB): below it, Linux sends one small window
+    // per delayed ACK, and the read of the 9 MB below takes 4 minutes.
     socket2::SockRef::from(&s)
-        .set_recv_buffer_size(4096)
+        .set_recv_buffer_size(64 * 1024)
         .unwrap();
     h2_start(&mut s);
     for i in 0..32 {
