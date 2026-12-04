@@ -139,11 +139,30 @@ Future<List<int>> h2get(
     Header.ascii(':path', path),
     Header.ascii(':authority', 'a'),
   ], endStream: true);
-  List<int> data = <int>[];
+  BytesBuilder data = BytesBuilder(copy: false);
   await for (StreamMessage m in s.incomingMessages) {
-    if (m is DataStreamMessage) data.addAll(m.bytes);
+    if (m is DataStreamMessage) data.add(m.bytes);
   }
-  return data;
+  return data.takeBytes();
+}
+
+/// All bytes of [s], in one list.
+Future<Uint8List> bytesOf(Stream<List<int>> s) async {
+  BytesBuilder b = BytesBuilder(copy: false);
+  await for (List<int> c in s) {
+    b.add(c);
+  }
+  return b.takeBytes();
+}
+
+/// [got] is [want]. Faster than `expect(got, want)` for megabytes (the
+/// matcher compares item by item): on a failure it names the first
+/// different byte.
+void expectBytes(List<int> got, List<int> want) {
+  expect(got.length, want.length, reason: 'the length');
+  for (int i = 0; i < want.length; i++) {
+    if (got[i] != want[i]) fail('byte $i is ${got[i]}, not ${want[i]}');
+  }
 }
 
 /// Waits until [ends] has [n] entries.
@@ -162,9 +181,10 @@ void main() {
   setUpAll(() async {
     expect(NativeHttpServer.loadError, isNull);
     dir = await Directory.systemTemp.createTemp('dox_file_');
-    big = Uint8List.fromList(<int>[
-      for (int i = 0; i < 3000000; i++) (i * 2654435761) >> 24 & 0xff,
-    ]);
+    big = Uint8List(3000000);
+    for (int i = 0; i < big.length; i++) {
+      big[i] = (i * 2654435761) >> 24 & 0xff;
+    }
     File('${dir.path}/big.bin').writeAsBytesSync(big);
     File('${dir.path}/wide.bin').openSync(mode: FileMode.write)
       ..truncateSync(wide)
@@ -206,8 +226,8 @@ void main() {
       expect(res.contentLength, 3000000);
       expect(res.headers.value('etag'), '"v1"');
       expect(res.headers.contentType?.mimeType, 'text/plain');
-      List<int> body = <int>[for (List<int> c in await res.toList()) ...c];
-      expect(body, big);
+      List<int> body = await bytesOf(res);
+      expectBytes(body, big);
       res = await (await client.getUrl(
         base.replace(
           path: '/file',
@@ -216,8 +236,8 @@ void main() {
       )).close();
       expect(res.statusCode, 206);
       expect(res.headers.value('content-range'), 'bytes 1000-70999/3000000');
-      body = <int>[for (List<int> c in await res.toList()) ...c];
-      expect(body, big.sublist(1000, 71000));
+      body = await bytesOf(res);
+      expectBytes(body, big.sublist(1000, 71000));
       client.close(force: true);
     }
     await endsReach(4);
@@ -242,9 +262,9 @@ void main() {
         h2get(c, '/file?name=big.bin&start=5&length=70000', scheme: scheme),
       ]);
       for (int i = 0; i < 8; i++) {
-        expect(got[i], big);
+        expectBytes(got[i], big);
       }
-      expect(got[8], big.sublist(5, 70005));
+      expectBytes(got[8], big.sublist(5, 70005));
       await c.finish();
     }
     await endsReach(18);

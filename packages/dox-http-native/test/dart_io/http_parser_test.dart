@@ -34,12 +34,13 @@ late NativeHttpServer server;
 List<Seen> seen = <Seen>[];
 
 /// Sends [request] (latin1) in pieces of [chunk] bytes (0: one piece) and
-/// reads the answer until the server closes, or until it is quiet for
-/// [quiet].
+/// reads the answer until the server closes, until [whole] is true for the
+/// text read so far, or until it is quiet for [quiet].
 Future<String> send(
   String request, {
   int chunk = 0,
   Duration quiet = const Duration(milliseconds: 250),
+  bool Function(String text)? whole,
 }) async {
   Socket socket = await Socket.connect('127.0.0.1', server.port);
   socket.setOption(SocketOption.tcpNoDelay, true);
@@ -56,6 +57,9 @@ Future<String> send(
   socket.listen(
     (List<int> d) {
       out.write(latin1.decode(d));
+      if (whole != null && whole(out.toString()) && !done.isCompleted) {
+        done.complete();
+      }
       arm();
     },
     onError: (Object e) {},
@@ -87,6 +91,12 @@ Future<String> send(
 }
 
 const List<int> sizes = <int>[0, 10, 1];
+
+/// The handler's whole answer is here: the body `ok`, with a length or as
+/// the last chunk. A keep-alive connection does not close, so this saves
+/// the [send] wait for quiet. (HEAD has no body: it waits.)
+bool answered(String text) =>
+    text.endsWith('\r\n\r\nok') || text.endsWith('ok\r\n0\r\n\r\n');
 
 void main() {
   setUpAll(() async {
@@ -134,6 +144,7 @@ void main() {
           String text = await send(
             bare ? request.replaceAll('\r', '') : request,
             chunk: chunk,
+            whole: answered,
           );
           expect(statusOf(text), 200, reason: text);
           expect(seen.length, 1);
