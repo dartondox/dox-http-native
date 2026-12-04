@@ -1,18 +1,21 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dox_http_native/src/bindings.dart';
 import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/response.dart';
 import 'package:dox_http_native/src/server.dart';
 
-/// [HttpRequest] for the native server. A body of up to 64 KiB is already
+/// [HttpRequest] for the native server. A body of up to 1 MiB is already
 /// read (Rust stops at the size limit with 413), so the stream gives it at
 /// once. By default a bigger body is read first too.
 ///
 /// With `streamBodies` on in [NativeHttpServer.bind], a bigger body (a
-/// `Content-Length` over 64 KiB, or a body with no length once it passes
-/// 64 KiB), HTTP/1.1 or HTTP/2, comes in parts while the handler runs
+/// `Content-Length` over 1 MiB, or a body with no length once it passes
+/// 1 MiB), HTTP/1.1 or HTTP/2, comes in parts while the handler runs
 /// ([isStreamed]). Without it, every body is read first. So the app routes the request before the
 /// body is read. The client may send more only after the listener took
 /// the parts (at most 1 MiB waits), so a paused listener (or none) holds
@@ -96,7 +99,7 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   final bool _http2;
 
   /// true when the body comes in parts as the handler runs: a body over
-  /// 64 KiB with `streamBodies` on, or HTTP/2
+  /// 1 MiB with `streamBodies` on, or HTTP/2
   /// `content-type: application/grpc*`. Then [body] is
   /// empty: listen to the request instead. A gRPC body has no size limit
   /// and no body timeout.
@@ -231,6 +234,53 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   /// the body bytes. Same bytes the stream gives. Empty when [isStreamed].
   Uint8List get body => _body;
 
+  /// The whole body in one buffer. Use it, not the stream, when the app
+  /// needs all of a big body at once (eg. to parse JSON): the parts of a
+  /// streamed body are copied into one buffer of native memory, not into
+  /// a list of the Dart heap, so a big body costs one copy and no garbage.
+  ///
+  /// A body that is not streamed comes as it is, with no copy. Throws
+  /// [BodyTooLargeException] once the body passes [max] bytes (then the
+  /// rest of the body is dropped), and [HttpException] when the body
+  /// does not come whole. Read the body once: with [readBody] or with the
+  /// stream.
+  Future<Uint8List> readBody({required int max}) async {
+    if (!isStreamed) {
+      if (_body.length > max) throw BodyTooLargeException(max);
+      return _body;
+    }
+    if (headers.contentLength > max) throw BodyTooLargeException(max);
+    // the parts wait (each is its own native memory or a small copy), then
+    // they are copied once. No buffer of the Content-Length up front: a
+    // slow client must not make the server hold bytes it never sent.
+    List<Uint8List> parts = <Uint8List>[];
+    int total = 0;
+    await for (Uint8List part in this) {
+      total += part.length;
+      if (total > max) throw BodyTooLargeException(max);
+      parts.add(part);
+    }
+    if (parts.length == 1) return parts.first;
+    if (total == 0) return Uint8List(0);
+    Uint8List whole = _nativeBytes(total);
+    int at = 0;
+    for (Uint8List part in parts) {
+      whole.setRange(at, at + part.length, part);
+      at += part.length;
+    }
+    return whole;
+  }
+
+  /// [size] bytes of native memory as a list. The Dart VM frees it with
+  /// its finalizer, and counts its size for the GC.
+  static Uint8List _nativeBytes(int size) {
+    Pointer<Uint8> ptr = doxAllocMem(size);
+    return ptr.asTypedList(size, finalizer: _freeMem, token: ptr.cast());
+  }
+
+  static final Pointer<NativeFinalizerFunction> _freeMem =
+      Native.addressOf<NativeFinalizerFunction>(doxFreeMem);
+
   @override
   int get contentLength => isStreamed
       ? headers.contentLength
@@ -297,6 +347,10 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
     void Function()? onDone,
     bool? cancelOnError,
   }) {
+    if (isStreamed && _taken) {
+      throw StateError('The body of this request was read already');
+    }
+    _taken = isStreamed;
     Stream<Uint8List> stream = isStreamed
         ? _parts.stream
         : _body.isEmpty
@@ -312,11 +366,21 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
 
   // ---- a body in parts ([isStreamed]) ----
 
-  /// bytes from Rust the listener did not take yet, in one buffer: a
-  /// million tiny parts are one chunk, not a million objects. At most the
-  /// stream window of Rust (1 MiB): the client waits for our acks.
-  /// Made on the first part: most requests have no streamed body.
-  late final BytesBuilder _waiting = BytesBuilder();
+  /// parts from Rust the listener did not take yet, at most the stream
+  /// window of Rust (1 MiB): the client waits for our acks. Each part is
+  /// this request's own (see `bodyPart`) and goes to the listener as it
+  /// is, with no join: a big part is native memory, so [readBody] copies
+  /// each byte once. Made on the first part: most requests have no
+  /// streamed body.
+  late final ListQueue<Uint8List> _waiting = ListQueue<Uint8List>();
+
+  /// small parts (under [_smallPart]) are joined here first: a million
+  /// tiny parts are some chunks of 4 KiB, not a million objects
+  BytesBuilder? _small;
+  static const int _smallPart = 4096;
+
+  /// the bytes in [_waiting] and [_small]
+  int _waitingBytes = 0;
 
   /// sync: a part counts as taken once `add` returns (the listener's
   /// `onData` ran). A paused listener gets no part, so none is acked.
@@ -328,6 +392,9 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   );
   bool _ended = false;
   bool _cancelled = false;
+
+  /// a streamed body has a listener already (the stream or [readBody])
+  bool _taken = false;
   bool _drainQueued = false;
 
   /// The listener came: tell Rust (an ack of 0 bytes), so it sends the
@@ -338,14 +405,24 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
     _drainSoon();
   }
 
-  /// For the server: a part of the body came (BODY_PART).
+  /// For the server: a part of the body came (BODY_PART). The part is
+  /// the request's own: the server copied it out of its batch, or it is
+  /// native memory of its own.
   void bodyPart(Uint8List part) {
     if (_cancelled) {
       // nobody reads any more: drop it, but let the client go on
       server.sendBodyAck(id, part.length);
       return;
     }
-    _waiting.add(part);
+    _waitingBytes += part.length;
+    if (part.length < _smallPart) {
+      BytesBuilder small = _small ??= BytesBuilder(copy: false);
+      small.add(part);
+      if (small.length >= _smallPart) _flushSmall();
+    } else {
+      _flushSmall();
+      _waiting.add(part);
+    }
     _drainSoon();
   }
 
@@ -360,7 +437,7 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
     if (_ended) return;
     _ended = true;
     if (status == 0 || (status == 2 && _isGrpc)) return _drainSoon();
-    _waiting.clear();
+    _clearWaiting();
     if (_cancelled) return;
     _parts.addError(
       HttpException(
@@ -397,25 +474,39 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
     if (parts.isClosed) return;
     int taken = 0;
     try {
-      // all that waits goes as one chunk, and what the listener got is acked
-      if (_waiting.isNotEmpty && parts.hasListener && !parts.isPaused) {
-        Uint8List part = _waiting.takeBytes();
-        taken = part.length;
+      // each part that waits goes as it is, and what the listener got is
+      // acked. The listener may pause or cancel in `add`.
+      _flushSmall();
+      while (_waiting.isNotEmpty && parts.hasListener && !parts.isPaused) {
+        Uint8List part = _waiting.removeFirst();
+        _waitingBytes -= part.length;
+        taken += part.length;
         parts.add(part);
       }
     } finally {
       // also when the listener throws: the client must not stall
       if (taken > 0) server.sendBodyAck(id, taken);
-      if (_ended && _waiting.isEmpty) parts.close();
+      if (_ended && _waitingBytes == 0 && !parts.isClosed) parts.close();
     }
+  }
+
+  void _flushSmall() {
+    BytesBuilder? small = _small;
+    if (small != null && small.isNotEmpty) _waiting.add(small.takeBytes());
+  }
+
+  void _clearWaiting() {
+    _waiting.clear();
+    _small?.clear();
+    _waitingBytes = 0;
   }
 
   /// The listener cancelled: drop what waits, and ack it and all later
   /// parts, so the client is not stuck.
   void _dropAll() {
     _cancelled = true;
-    int dropped = _waiting.length;
-    _waiting.clear();
+    int dropped = _waitingBytes;
+    _clearWaiting();
     server.sendBodyAck(id, dropped);
   }
 }
@@ -431,4 +522,16 @@ class _ConnectionInfo implements HttpConnectionInfo {
 
   @override
   final int localPort;
+}
+
+/// The request body passed the `max` of [NativeRequest.readBody]. The
+/// answer for it is 413 Payload Too Large.
+class BodyTooLargeException implements IOException {
+  const BodyTooLargeException(this.max);
+
+  /// the most bytes the body may have
+  final int max;
+
+  @override
+  String toString() => 'BodyTooLargeException: the body is over $max bytes';
 }

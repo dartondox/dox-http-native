@@ -4510,16 +4510,13 @@ fn upload(port: u16, head: &[u8], len: usize) -> (StdStream, std::thread::JoinHa
 fn big_body_streams_with_acks_and_small_body_does_not() {
     let (mut core, port) = new_core(big_limits());
     let mut inb = vec![0u8; 1 << 18];
-    let small = vec![b'a'; STREAM_MIN];
-    let mut s = connect(port);
-    let head = format!(
-        "POST /s HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-        small.len()
-    );
-    s.write_all(&[head.as_bytes(), &small].concat()).unwrap();
+    // STREAM_MIN does not fit in the socket buffers: a thread writes it
+    let head = format!("POST /s HTTP/1.1\r\nContent-Length: {STREAM_MIN}\r\n\r\n");
+    let (_s1, t1) = upload(port, head.as_bytes(), STREAM_MIN);
     let got = collect(&mut core, &mut inb, 1);
+    t1.join().unwrap();
     assert_eq!(got[0].flags & 16, 0, "small body streamed");
-    assert_eq!(got[0].body, small);
+    assert_eq!(got[0].body, vec![b'x'; STREAM_MIN]);
     // 3 MiB: Dart does not ack, so Rust holds one window
     let len = 3 << 20;
     let head = format!("POST /b HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
@@ -4633,7 +4630,7 @@ fn early_404_on_a_big_upload_reaches_the_client() {
 #[test]
 fn streamed_chunked_body_over_the_limit_fails() {
     let lim = Limits {
-        body: 200_000,
+        body: crate::STREAM_MIN + 200_000,
         stream: true,
         ..limits()
     };
@@ -4642,7 +4639,8 @@ fn streamed_chunked_body_over_the_limit_fails() {
     s.write_all(b"POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
         .unwrap();
     let chunk = [b"8000\r\n".as_slice(), &[b'y'; 0x8000], b"\r\n"].concat();
-    for _ in 0..8 {
+    let big = crate::STREAM_MIN / 0x8000;
+    for _ in 0..big + 8 {
         if s.write_all(&chunk).is_err() {
             break;
         }
@@ -4657,7 +4655,7 @@ fn streamed_chunked_body_over_the_limit_fails() {
     let mut s = connect(port);
     s.write_all(b"POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
         .unwrap();
-    for _ in 0..4 {
+    for _ in 0..big + 4 {
         s.write_all(&chunk).unwrap();
     }
     s.write_all(b"0\r\n\r\n").unwrap();
@@ -4665,7 +4663,7 @@ fn streamed_chunked_body_over_the_limit_fails() {
     let _ = s.read_to_end(&mut text);
     let text = String::from_utf8_lossy(&text);
     assert!(
-        text.contains(&format!("content-length: {}\r\n", 2 + 4 * 0x8000)),
+        text.contains(&format!("content-length: {}\r\n", 2 + (big + 4) * 0x8000)),
         "{text:?}"
     );
 }
@@ -4676,8 +4674,11 @@ fn streamed_chunked_body_over_the_limit_fails() {
 fn streamed_body_timeout() {
     let (port, log) = serve(big_limits());
     let mut s = connect(port);
-    s.write_all(b"POST /x HTTP/1.1\r\nContent-Length: 200000\r\n\r\n")
-        .unwrap();
+    let head = format!(
+        "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        crate::STREAM_MIN + 200_000
+    );
+    s.write_all(head.as_bytes()).unwrap();
     s.write_all(&[b'z'; 100_000]).unwrap();
     let mut text = Vec::new();
     let _ = s.read_to_end(&mut text);
@@ -4864,12 +4865,18 @@ fn http2_first_part_never_comes_before_its_record() {
     }
     frame::write_headers(&mut req, 1, &block, false, 16 * 1024);
     let part = vec![3u8; 16 * 1024];
-    for _ in 0..5 {
+    let frames = crate::STREAM_MIN / part.len() + 1;
+    for _ in 0..frames {
         frame::write(&mut req, frame::DATA, 0, 1, &part);
     }
-    let sent = 5 * part.len();
-    let mut s = connect(port);
-    s.write_all(&req).unwrap();
+    let sent = frames * part.len();
+    // about STREAM_MIN of frames: more than the socket buffers, so a
+    // thread writes them while `core` reads
+    let s = connect(port);
+    let mut w = s.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = w.write_all(&req);
+    });
     // no room for the record
     let mut small = vec![0u8; 8];
     let stop = Instant::now() + Duration::from_secs(5);
@@ -4907,6 +4914,8 @@ fn http2_first_part_never_comes_before_its_record() {
         .map(|r| r.body.len())
         .sum();
     assert_eq!(got, sent, "no byte lost");
+    writer.join().unwrap();
+    drop(s);
 }
 
 /// A `Content-Length` over the limit (read and dropped, then 413) keeps

@@ -91,12 +91,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// with a bigger `Content-Length` and `Expect: 100-continue` gets 413
   /// before it is sent. Any other too big body is read and dropped first,
   /// so the client sees the 413 and not a reset.
-  /// With [streamBodies], a body over 64 KiB is not read before the handler
+  /// With [streamBodies], a body over 1 MiB is not read before the handler
   /// runs: it streams to the handler ([NativeRequest.isStreamed]), and Rust
-  /// holds at most 1 MiB of it. So a request to an unknown route, or one
+  /// holds at most 1 MiB of it. A smaller body comes whole: Rust may hold
+  /// 1 MiB of a streamed body anyway, and a whole body is faster. So a request to an unknown route, or one
   /// that fails its auth check, never makes the server hold a whole
   /// upload. The handler must then read the body from the request stream,
-  /// not from [NativeRequest.body]. Without it (the default), Rust reads
+  /// not from [NativeRequest.body], or with [NativeRequest.readBody]. Without it (the default), Rust reads
   /// each body whole before the handler runs, up to the size limit.
   /// A client that sends no body bytes for [bodyTimeout] (idle time) gets
   /// 408. A slow but steady upload is fine.
@@ -519,6 +520,34 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// the body of a request with none: no view per request
   static final Uint8List _noBody = Uint8List(0);
 
+  /// Frees the native bodies (flag bit 2) of the records of a batch from
+  /// [p] on. For a batch that threw: no Dart list owns them. A body part
+  /// among them is lost, so its body ends with an error: it must not
+  /// look whole.
+  void _freeRest(ByteData d, int p) {
+    List<int> cut = <int>[];
+    while (p + 44 <= d.lengthInBytes) {
+      int flags = d.getUint32(p + 8, Endian.little);
+      int at =
+          p +
+          44 +
+          d.getUint16(p + 12, Endian.little) +
+          d.getUint16(p + 14, Endian.little) +
+          d.getUint32(p + 16, Endian.little);
+      if (flags & 4 == 4) {
+        doxFreeBody(
+          Pointer<Void>.fromAddress(d.getUint64(at + 8, Endian.little)),
+        );
+      }
+      if ((flags >> 8) & 0xff == 7) cut.add(d.getUint64(p, Endian.little));
+      p = at + d.getUint32(p + 20, Endian.little);
+    }
+    // after all frees: a listener of the error may throw too
+    for (int id in cut) {
+      bodies.remove(id)?.bodyEnd(1);
+    }
+  }
+
   /// The requests and messages from one `dox_run` call.
   void _onBatch(Uint8List b) {
     ByteData d = ByteData.sublistView(b);
@@ -526,6 +555,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     // bytes of WebSocket messages in this batch, acknowledged at the end
     int wsBytes = 0;
     _inBatch = true;
+    bool whole = false;
     try {
       while (p + 28 <= b.length) {
         int id = d.getUint64(p, Endian.little);
@@ -577,9 +607,12 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
           continue;
         }
         if (kind == 7) {
-          // a part of a streamed request body. A copy: the request may
-          // keep it longer than this batch.
-          bodies[id]?.bodyPart(Uint8List.fromList(body));
+          // a part of a streamed request body. A part in this batch is
+          // copied: the request may keep it longer than the batch. A part
+          // in native memory is the request's own already.
+          bodies[id]?.bodyPart(
+            flags & 4 == 4 ? body : Uint8List.fromList(body),
+          );
           continue;
         }
         if (kind == 8) {
@@ -624,7 +657,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
           _answeredIds.add(id);
         }
       }
+      whole = true;
     } finally {
+      // a record threw: the native bodies of the records after it got no
+      // finalizer, so they are freed here
+      if (!whole) _freeRest(d, p);
       // a request still open after its batch (an async handler, a stream)
       // gets its own copy of its bytes, so it does not keep the batch alive.
       // A WebSocket upgrade counts as answered, but the app often keeps

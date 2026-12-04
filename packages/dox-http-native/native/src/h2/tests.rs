@@ -2621,6 +2621,37 @@ mod conn {
         assert!(c.send(frame::DATA, 0, 19, &[0; 900]).is_empty());
     }
 
+    /// With big bodies streamed, the bodies that are buffered (each at
+    /// most STREAM_MIN) share UNACKED_CAP, not BODY_STREAMS_CAP times a
+    /// big body limit: many open streams of almost STREAM_MIN each can
+    /// not pin `max_streams` MiB. The stream that goes over is refused.
+    #[test]
+    fn with_streaming_on_buffered_bodies_share_a_small_bound() {
+        let mut c = Client::with_max(250, 64 << 20);
+        c.h2.stream_big = true;
+        let frames = crate::STREAM_MIN / 16_384 - 1;
+        let fits = UNACKED_CAP as usize / (frames * 16_384);
+        let mut refused = None;
+        for i in 0..fits as u32 + 1 {
+            let id = 1 + 2 * i;
+            c.send(
+                frame::HEADERS,
+                frame::END_HEADERS,
+                id,
+                &post(crate::STREAM_MIN),
+            );
+            for f in data_n(&mut c, id, frames) {
+                if f.0.kind == frame::RST_STREAM {
+                    refused = Some((f.0.id, code(&[f])));
+                }
+            }
+        }
+        let last = 1 + 2 * fits as u32;
+        assert_eq!(refused, Some((last, frame::REFUSED_STREAM)));
+        assert!(c.h2.buffered <= UNACKED_CAP as usize);
+        assert!(c.recs.is_empty(), "nothing is streamed");
+    }
+
     /// A POST header block with no content-length; `ct`: its content type.
     fn post_open(ct: &str) -> Vec<u8> {
         block(&[
@@ -2713,12 +2744,13 @@ mod conn {
             1,
             &post_open("text/plain"),
         );
-        data_n(&mut c, 1, 4);
-        assert!(c.recs.is_empty() && c.h2.buffered == 4 * 16_384);
+        let n = crate::STREAM_MIN / 16_384;
+        data_n(&mut c, 1, n);
+        assert!(c.recs.is_empty() && c.h2.buffered == n * 16_384);
         data_n(&mut c, 1, 1);
         assert_eq!(record(&c.recs[0]).0, 8 | 16);
         assert_eq!(c.h2.buffered, 0);
-        assert_eq!(parts(&mut c), (5 * 16_384, vec![]));
+        assert_eq!(parts(&mut c), ((n + 1) * 16_384, vec![]));
         c.send(frame::DATA, frame::END_STREAM, 1, b"end");
         assert_eq!(parts(&mut c), (3, vec![(0, 0)]));
     }
@@ -2727,7 +2759,7 @@ mod conn {
     /// yet, and BODY_END 1. Dart's request is gone.
     #[test]
     fn a_streamed_body_over_its_limit_fails() {
-        let mut c = Client::with_max(250, 100_000);
+        let mut c = Client::with_max(250, crate::STREAM_MIN + 20_000);
         c.h2.stream_big = true;
         c.send(
             frame::HEADERS,
@@ -2735,7 +2767,7 @@ mod conn {
             1,
             &post_open("text/plain"),
         );
-        let fs = data_n(&mut c, 1, 7);
+        let fs = data_n(&mut c, 1, crate::STREAM_MIN / 16_384 + 2);
         let heads: Vec<_> = fs.iter().filter(|f| f.0.kind == frame::HEADERS).collect();
         assert_eq!(heads.len(), 1);
         assert!(decode(&heads[0].1).contains(&(":status".into(), "413".into())));

@@ -55,7 +55,7 @@ external int doxBind(
   int resetRate,
 );
 
-/// Turns the streaming of request bodies over 64 KiB on or off for
+/// Turns the streaming of request bodies over 1 MiB on or off for
 /// [handle]. Off (the default): each body is read whole first. Call it
 /// right after [doxBind].
 @Native<Void Function(Int64, Bool)>(symbol: 'dox_stream_bodies')

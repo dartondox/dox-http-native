@@ -195,8 +195,11 @@ const BODY_PART: u32 = 7;
 const BODY_END: u32 = 8;
 /// A request body over this many bytes streams to Dart (see "Streamed
 /// request body" above). A smaller one comes whole in the record: the
-/// usual JSON body, with no extra record.
-const STREAM_MIN: usize = 64 * 1024;
+/// usual JSON body, with no extra record. Same as the body window of a
+/// streamed body: Rust may hold that much of it anyway, so a smaller body
+/// saves no memory by streaming, and whole it costs Dart no join of parts
+/// (64 KiB made 100 KiB bodies 9x slower).
+const STREAM_MIN: usize = 1 << 20;
 /// A body this big or bigger goes to Dart without a copy (external typed
 /// data). A smaller one is copied: for a few bytes a copy is cheaper than
 /// a finalizer.
