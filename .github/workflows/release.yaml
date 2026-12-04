@@ -64,8 +64,11 @@ jobs:
   test:
     needs: check
     uses: ./.github/workflows/ci.yaml
+    # pull-requests: read is for the `changes` job of ci.yaml. A called
+    # workflow can not ask for more than this, or the run does not start.
     permissions:
       contents: read
+      pull-requests: read
     with:
       package: ${{ needs.check.outputs.package }}
 
