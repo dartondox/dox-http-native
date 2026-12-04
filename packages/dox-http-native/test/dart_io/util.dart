@@ -36,7 +36,9 @@ HttpClient newClient() {
 }
 
 /// Sends [request] as latin1 on a raw socket. Returns everything that the
-/// server sends until it closes the connection or [wait] passes.
+/// server sends until it closes the connection or [wait] passes. When all
+/// that came is whole answers (see [wholeAnswers]), it waits only 200 ms
+/// more for other bytes: a keep-alive connection does not close.
 Future<String> raw(
   int port,
   Object request, {
@@ -46,8 +48,22 @@ Future<String> raw(
   Socket socket = await Socket.connect('127.0.0.1', port);
   StringBuffer out = StringBuffer();
   Completer<void> done = Completer<void>();
+  bool sent = false;
+  Timer? quiet;
+  void check() {
+    quiet?.cancel();
+    if (sent && wholeAnswers(out.toString())) {
+      quiet = Timer(const Duration(milliseconds: 200), () {
+        if (!done.isCompleted) done.complete();
+      });
+    }
+  }
+
   socket.listen(
-    (List<int> data) => out.write(latin1.decode(data)),
+    (List<int> data) {
+      out.write(latin1.decode(data));
+      check();
+    },
     onError: (Object _) {},
     onDone: () {
       if (!done.isCompleted) done.complete();
@@ -68,9 +84,50 @@ Future<String> raw(
   } on SocketException {
     // the server closed already (for example a bad request)
   }
+  sent = true;
+  check();
   await done.future.timeout(wait, onTimeout: () {});
+  quiet?.cancel();
   socket.destroy();
   return out.toString();
+}
+
+/// [text] is one or more whole HTTP/1.1 answers and nothing more: each
+/// head is complete, and so is each body (by its Content-Length, or the
+/// last chunk). An answer that ends only at the close, an informational
+/// answer last (more must come), or an answer to HEAD (its length has no
+/// body) is not whole: then [raw] waits as before.
+bool wholeAnswers(String text) {
+  int at = 0;
+  if (text.isEmpty) return false;
+  while (at < text.length) {
+    int end = text.indexOf('\r\n\r\n', at);
+    if (end < 0) return false;
+    String head = text.substring(at, end);
+    at = end + 4;
+    int status = statusOf(head);
+    head = head.toLowerCase();
+    if (status == 0) return false;
+    if (status < 200) {
+      if (at == text.length) return false;
+      continue;
+    }
+    if (status == 204 || status == 304) continue;
+    if (head.contains('\r\ntransfer-encoding: chunked')) {
+      // the last chunk: first, or after the CRLF of a chunk
+      int last = text.startsWith('0\r\n\r\n', at)
+          ? at - 2
+          : text.indexOf('\r\n0\r\n\r\n', at);
+      if (last < 0) return false;
+      at = last + 7;
+      continue;
+    }
+    RegExpMatch? m = RegExp(r'\r\ncontent-length: *(\d+)').firstMatch(head);
+    if (m == null) return false;
+    at += int.parse(m.group(1)!);
+    if (at > text.length) return false;
+  }
+  return at == text.length;
 }
 
 /// The status code of the first response in [response], or 0 when empty.
