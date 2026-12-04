@@ -1,4 +1,4 @@
-## Unreleased
+## 3.2.10
 
 - Security: a big request body need not stay in memory before the app sees the request. Before, Rust read each body whole before Dart got the request. The client's `Content-Type` selected the limit. Thus any client could send a `multipart/form-data` body of up to `maxMultipartSize` (100 MiB) to any path, also to a path with no route. Many such connections could use all the memory of the process. Set `streamBodies: true` in `NativeHttpServer.bind` to close this. dox_core sets it.
 - New: `NativeHttpServer.bind(streamBodies: true)`. The default is false: then each body is read whole first, as before. With true, a body of more than 1 MiB streams to the handler, on HTTP/1.1 and HTTP/2. This applies to a `Content-Length` of more than 1 MiB, and to a body with no length after its first 1 MiB. Dart gets the request before the body. Then `NativeRequest.isStreamed` is true and `body` is empty: read the body from the request stream, or with `readBody`. A body of 1 MiB or less comes whole in the request, as before. Rust can keep 1 MiB of a streamed body, thus a smaller body uses no more memory when it is whole. A whole body is also faster: with a limit of 64 KiB, a body of 100 KiB was 9 times slower.
@@ -14,7 +14,7 @@
 - With `streamBodies`, an HTTP/2 connection keeps a maximum of 16 MiB of the bodies that it reads whole (bodies of 1 MiB or less). Before, the limit was 4 times the body limit (400 MiB with the dox_core defaults), so a client could open 250 streams of almost 1 MiB each. A stream that goes over the limit gets `REFUSED_STREAM`, and the client can send it again.
 - gRPC on HTTP/2 streams its body as before, with and without `streamBodies`.
 - With `streamBodies`, on HTTP/1.1, a request with `Expect: 100-continue` and a streamed body gets `100 Continue` only when the handler starts to read the body. A handler that answers first (for example a 404) never makes the client upload the body.
-- ABI: the new FFI function `dox_stream_bodies` sets the flag after `dox_bind`. The record layout did not change. Increase the ABI version at release.
+- ABI 13: the new FFI function `dox_stream_bodies` sets the flag after `dox_bind`. The record layout did not change.
 
 ## 3.2.9
 
