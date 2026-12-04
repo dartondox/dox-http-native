@@ -35,15 +35,15 @@ const List<int> _waitSeconds = <int>[1, 3];
 /// `dart run tool/native_hashes.dart dox_http_native-v<version>`
 const Map<String, String> _sha256 = <String, String>{
   'dox_http_native-linux-arm64.so':
-      'b5206de2600582be64760ee84edb5fc2dd9e17f430e00fbbed5bc664f31285dd',
+      '1fea3445198e5e14561f4422f41b6f68fd2f898be451cf132559f7699280b689',
   'dox_http_native-linux-x64.so':
-      'c6d8aa231c01357409fed18e79ec4aebdcaf343f30482b7ad18e22f781cc9782',
+      '5423a9642a08033b299333dc19808d6118e816146b971dee63398df129341fa1',
   'dox_http_native-macos-arm64.dylib':
-      'a2dc47dcb2946566228c9e7cc9a9980faee5e5d8173f5f4eec21ee09b5901429',
+      '3d99ab1e3febf8121d6cfe7587c3c1752fd7de0a35613931b853d2a8945686f5',
   'dox_http_native-macos-x64.dylib':
-      '4f7f403cf9004c48e78b1a3f867aef2e2dd7e9fabb115e82479666b1643eab30',
+      'ba99e396df838fdd3dbd74a379cc619efd306dda8594da7af7f2a3ee6ed2214f',
   'dox_http_native-windows-x64.dll':
-      'e305770c66ce8d39df37c4404528264023c9d8f2e6f06d1baad11fe4041107c2',
+      '6791e5a0b56c33eb04cf393d39e49c560a44bbf7cfe4f0f262c7618d0ec350f1',
 };
 
 void main(List<String> args) async {
