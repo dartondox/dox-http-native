@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+# Each job has a timeout-minutes: a hung test fails the job in minutes, not
+# after the 6 h default. A normal run takes 2 to 3 times less (the build: a
+# macOS runner can be slow). The time in the queue does not count.
+
 env:
   # the oldest glibc that the Linux libraries load on
   GLIBC: "2.34"
@@ -42,6 +46,7 @@ jobs:
   # Pub workspace: one `dart pub get` at the root links all packages.
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,6 +76,7 @@ jobs:
         part: [rust, dart-0, dart-1]
     name: test-native (${{ matrix.part }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       PART: ${{ matrix.part }}
     steps:
@@ -138,6 +144,7 @@ jobs:
     needs: test-native-part
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     env:
       RESULT: ${{ needs.test-native-part.result }}
     steps:
@@ -147,6 +154,7 @@ jobs:
   # the workspace or CI files). Main and a release always test it.
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: read
     outputs:
@@ -171,6 +179,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.client == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -225,6 +234,7 @@ jobs:
   # HTTP/2, so a bad preface closes the connection and 3.5/2 passes.
   h2spec:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -276,6 +286,7 @@ jobs:
   # tool/autobahn/check.py fails the job on any case that did not pass.
   autobahn:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -332,6 +343,7 @@ jobs:
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, file: 'lib{0}.so', asset: '{0}-linux-arm64.so', zig: true }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, file: '{0}.dll', asset: '{0}-windows-x64.dll' }
     runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 30
     env:
       TARGET: ${{ matrix.platform.target }}
       FILE: ${{ format(matrix.platform.file, matrix.package) }}
