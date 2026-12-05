@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fixed: `headers.set` and `headers.add` accept a list for `content-length`, as dart:io does. Thus shelf runs on `NativeHttpServer` with `shelf_io.serveRequests`. Before, shelf got a `FormatException` on each response.
+
 ## 3.2.10
 
 - Security: a big request body need not stay in memory before the app sees the request. Before, Rust read each body whole before Dart got the request. The client's `Content-Type` selected the limit. Thus any client could send a `multipart/form-data` body of up to `maxMultipartSize` (100 MiB) to any path, also to a path with no route. Many such connections could use all the memory of the process. Set `streamBodies: true` in `NativeHttpServer.bind` to close this. dox_core sets it.
