@@ -277,7 +277,7 @@ class NativeHeaders implements HttpHeaders {
   @override
   void add(String name, Object value, {bool preserveHeaderCase = false}) {
     name = _checkName(name.toLowerCase());
-    if (_special(name, value)) return;
+    if (_special(name, value, true)) return;
     // check all values first: a bad one changes nothing
     List<String> values = _values(value);
     (_own()[name] ??= <String>[]).addAll(values);
@@ -326,15 +326,37 @@ class NativeHeaders implements HttpHeaders {
   }
 
   /// content-length is kept as a number, like dart:io.
-  bool _special(String name, Object value) {
+  bool _special(String name, Object value, [bool add = false]) {
     if (name == HttpHeaders.contentLengthHeader) {
       if (_locked()) return true;
-      // shelf sends a list (['12']), like dart:io accepts
-      Object? v = value is Iterable<Object?> ? value.lastOrNull : value;
-      contentLength = v is int ? v : (v == null ? -1 : int.parse(_text(v)));
+      contentLength = _length(contentLength, value, add);
       return true;
     }
     return false;
+  }
+
+  /// content-length as dart:io takes it: digits only. With a list the last
+  /// value wins; set of an empty list clears it, add of one keeps it.
+  static int _length(int old, Object value, bool add) {
+    if (value is! Iterable<Object?>) return _digits(value);
+    int n = add ? old : -1;
+    for (Object? v in value) {
+      n = _digits(v);
+    }
+    return n;
+  }
+
+  static int _digits(Object? v) {
+    if (v is int && v >= 0) return v;
+    if (v is String && v.isNotEmpty) {
+      bool ok = true;
+      for (int i = 0; i < v.length && ok; i++) {
+        int c = v.codeUnitAt(i);
+        ok = c >= 48 && c <= 57;
+      }
+      if (ok) return int.parse(v);
+    }
+    throw HttpException('Content-Length must contain only digits: $v');
   }
 
   static String _text(Object? value) {

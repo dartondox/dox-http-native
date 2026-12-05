@@ -121,12 +121,25 @@ void main() {
     expect(h.value('x-id'), 'a\tb ~!');
   });
 
-  test('content-length as a list, like shelf sets it', () {
+  test('content-length like dart:io: lists, add, bad values', () {
     NativeHeaders h = NativeHeaders.response(NativeHeaders.empty());
     h.set('content-length', <String>['12']);
     expect(h.contentLength, 12);
+    h.add('content-length', <String>[]);
+    expect(h.contentLength, 12);
+    h.add('content-length', <Object>['3', 4]);
+    expect(h.contentLength, 4);
     h.set('content-length', <String>[]);
     expect(h.contentLength, -1);
+    h.set('content-length', 7);
+    for (Object bad in <Object>['+5', ' 5', '0x10', 'abc', '', -1]) {
+      expect(() => h.set('content-length', bad), throwsA(isA<HttpException>()));
+    }
+    expect(
+      () => h.set('content-length', <String?>['1', null]),
+      throwsA(isA<HttpException>()),
+    );
+    expect(h.contentLength, 7);
   });
 
   test('a bad value keeps the old header', () {
