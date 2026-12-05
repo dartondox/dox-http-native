@@ -1,6 +1,7 @@
 ## Unreleased
 
 - Fixed: `headers.set` and `headers.add` accept a list for `content-length`, as dart:io does. Thus shelf runs on `NativeHttpServer` with `shelf_io.serveRequests`. Before, shelf got a `FormatException` on each response.
+- Fixed: the server now acts like dart:io in more cases, so shelf's adapter tests pass. Repeated values of a header go on one line, joined with ", ". `set-cookie` and the names given to `noFolding` are not joined. The app's `date` header replaces the server date. `transfer-encoding: chunked` turns on chunked coding. `bufferOutput = false` sends each part at once. `statusCode` must be 100 to 999 and not 101. A 1xx answer closes the connection.
 
 ## 3.2.10
 

@@ -2230,6 +2230,21 @@ pub(crate) fn parse_len(v: &[u8]) -> Option<u64> {
     })
 }
 
+/// The `date` line of an answer: none when Dart's lines hold the app's
+/// own (kind bit 11, 0x800).
+fn own_date(kind: u16, date: &[u8]) -> &[u8] {
+    if kind & 0x800 != 0 { b"" } else { date }
+}
+
+/// True when Dart's header lines hold a `date` line.
+pub(crate) fn has_date_line(lines: &[u8]) -> bool {
+    lines.split(|&c| c == b'\n').any(|line| {
+        line.iter()
+            .position(|&c| c == b':')
+            .is_some_and(|at| line[..at].trim_ascii().eq_ignore_ascii_case(b"date"))
+    })
+}
+
 /// The `content-length` of Dart's header lines: None when there is none,
 /// Some(None) when it is not a number.
 pub(crate) fn length_line(lines: &[u8]) -> Option<Option<u64>> {
@@ -3439,7 +3454,7 @@ impl Core {
     fn answer(&mut self, id: u64, status: u16, kind: u16, lines: &[u8], body: &[u8]) {
         let idx = (id >> 32) as usize;
         let seq = id as u32;
-        let date = &self.date.1;
+        let date = own_date(kind, &self.date.1);
         if let Some(c) = self.conns.get_mut(idx) {
             self.wpool.lend(&mut c.wbuf);
         }
@@ -3504,7 +3519,9 @@ impl Core {
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
-        if kind & 0x200 != 0 {
+        // a 1xx is no final answer (101 comes only with kind 1): the client
+        // still waits for one, so the connection closes after it
+        if kind & 0x200 != 0 || (status < 200 && kind & 0xff != 1) {
             s.close = true;
             c.closing = true;
         }
@@ -3519,7 +3536,7 @@ impl Core {
                     status,
                     lines: lines.to_vec(),
                     body: body.to_vec(),
-                    date: date.clone(),
+                    date: date.to_vec(),
                     way,
                     h2: false,
                     level: (kind >> 12) as u8,
@@ -3698,7 +3715,7 @@ impl Core {
         let seq = id as u32;
         let sid = src.sid;
         let len = src.left;
-        let date = &self.date.1;
+        let date = own_date(kind, &self.date.1);
         let c = &mut self.conns[idx]; // `waits` found it
         // the kernel takes only this much that is not on its way to the
         // client: else a client that does not read costs MBs of kernel
@@ -3731,7 +3748,7 @@ impl Core {
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
-        if kind & 0x200 != 0 {
+        if kind & 0x200 != 0 || status < 200 {
             s.close = true;
             c.closing = true;
         }

@@ -826,12 +826,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   void _line(String name, String value) {
     if (_skipType && name == HttpHeaders.contentTypeHeader) return;
     if (name == HttpHeaders.contentLengthHeader ||
-        name == HttpHeaders.transferEncodingHeader ||
-        name == HttpHeaders.dateHeader) {
-      // Rust sets these (the length and the framing from the body, the date
-      // from its clock). A second `date` line would break RFC 9110 6.6.1.
+        name == HttpHeaders.transferEncodingHeader) {
+      // Rust sets these from the body
       return;
     }
+    // the app's date wins, like dart:io: kind bit 11 tells Rust to add
+    // none (a second `date` line would break RFC 9110 6.6.1)
+    if (name == HttpHeaders.dateHeader) _dateLine = true;
     if (name == HttpHeaders.connectionHeader &&
         value.toLowerCase().contains('close')) {
       _closeLine = true;
@@ -946,6 +947,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   }
 
   void _headerLines(NativeResponse res) {
+    _closeLine = false;
+    _dateLine = false;
     NativeHeaders headers = res.headers;
     HeaderLines? extra = res.headerLines;
     if (extra != null && extra.hasContentType) {
@@ -997,7 +1000,6 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     // kind bits 12 to 15: the gzip level
     int zipKind = zip ? 0x100 | (_compressLevel << 12) : 0;
     int start = _startRecord(req.id, res.statusCode, zipKind);
-    _closeLine = false;
     _headerLines(res);
     // a HEAD answer has no body: it keeps the length the handler set.
     // 1xx, 204 and 304 have no length (like the streamed answer)
@@ -1008,15 +1010,25 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     if (req.method == 'HEAD' && body.isEmpty && length > 0 && !noBody) {
       _lengthLine(length);
     }
-    // kind bit 9: the lines say `connection: close`, Rust closes after
-    if (_closeLine) {
-      _outData.setUint16(start + 10, zipKind | 0x200, Endian.little);
-    }
+    _lineBits(start, zipKind);
     _endRecord(start, body);
   }
 
   /// [_line] wrote `connection: close`
   bool _closeLine = false;
+
+  /// [_line] wrote a `date` line of the app
+  bool _dateLine = false;
+
+  /// Kind bit 9: the lines say `connection: close`, Rust closes after.
+  /// Kind bit 11: the lines hold `date`, Rust adds none.
+  void _lineBits(int start, int kind) {
+    if (_closeLine) kind |= 0x200;
+    if (_dateLine) kind |= 0x800;
+    if (_closeLine || _dateLine) {
+      _outData.setUint16(start + 10, kind, Endian.little);
+    }
+  }
 
   /// Starts the answer of [req] with a body in parts. [first] is the first
   /// part. Returns the stream id for [sendPart] and [endStream].
@@ -1034,6 +1046,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     bool noBody =
         (status >= 100 && status < 200) || status == 204 || status == 304;
     if (length >= 0 && !noBody) _lengthLine(length);
+    _lineBits(start, 6);
     _endRecord(start, first, id);
     return id;
   }
@@ -1080,11 +1093,8 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     int bits = zip ? 0x100 | (_compressLevel << 12) : 0;
     if (opened != null) bits |= 0x400;
     int at = _startRecord(req.id, res.statusCode, 11 | bits);
-    _closeLine = false;
     _headerLines(res);
-    if (_closeLine) {
-      _outData.setUint16(at + 10, 11 | bits | 0x200, Endian.little);
-    }
+    _lineBits(at, 11 | bits);
     List<int> name = opened != null ? Uint8List(8) : utf8.encode(path);
     Uint8List body = Uint8List(24 + name.length);
     ByteData.sublistView(body)

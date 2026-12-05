@@ -101,6 +101,7 @@ class NativeHeaders implements HttpHeaders {
       _mutable = true,
       _http10 = false,
       _map = defaults._entries,
+      _noFold = defaults._noFold,
       _shared = true;
 
   /// An empty, mutable set (the server defaults).
@@ -246,10 +247,17 @@ class NativeHeaders implements HttpHeaders {
   }
 
   /// every header line, for the response record. content-length and
-  /// transfer-encoding are left out: Rust sets them from the body.
+  /// transfer-encoding are left out: Rust sets them from the body. The
+  /// values of a name go on one line, joined with ", ", like dart:io
+  /// (not for set-cookie and the names of [noFolding]).
   void forEachLine(void Function(String name, String value) write) {
     for (MapEntry<String, List<String>> e in _entries.entries) {
-      for (String value in e.value) {
+      List<String> values = e.value;
+      if (values.length > 1 && _folds(e.key)) {
+        write(e.key, values.join(', '));
+        continue;
+      }
+      for (String value in values) {
         write(e.key, value);
       }
     }
@@ -332,6 +340,13 @@ class NativeHeaders implements HttpHeaders {
       contentLength = _length(contentLength, value, add);
       return true;
     }
+    if (name == HttpHeaders.transferEncodingHeader && _mutable) {
+      // like dart:io: chunked turns chunkedTransferEncoding on. The line is
+      // kept for reads; the server writes its own framing.
+      if ('$value'.toLowerCase().contains('chunked') && !_locked()) {
+        _chunked = true;
+      }
+    }
     return false;
   }
 
@@ -404,7 +419,19 @@ class NativeHeaders implements HttpHeaders {
   }
 
   @override
-  void noFolding(String name) {}
+  void noFolding(String name) {
+    // a new set: the one of the server defaults is shared
+    _noFold = <String>{...?_noFold, _checkName(name.toLowerCase())};
+    // own lines (the cached lines of the defaults fold all names), and a
+    // new version for the cache of the defaults
+    if (_mutable) _own();
+  }
+
+  Set<String>? _noFold;
+
+  bool _folds(String name) =>
+      name != HttpHeaders.setCookieHeader &&
+      !(_noFold?.contains(name) ?? false);
 
   @override
   int get contentLength {

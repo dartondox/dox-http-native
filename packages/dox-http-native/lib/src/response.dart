@@ -61,8 +61,21 @@ class NativeResponse implements HttpResponse {
   int get statusCode => _statusCode;
 
   @override
+  /// 100 to 999, like dart:io (a code that is not 3 digits would break the
+  /// status line), but not `101`: it would make a proxy open a tunnel, so
+  /// it comes only from a WebSocket upgrade. A 1xx answer closes the
+  /// connection after it (the client still waits for a final answer).
+  /// HTTP/2 has no 1xx final answer: 200 to 999. Else [ArgumentError].
   set statusCode(int code) {
     if (_headSent()) return;
+    int min = _request.protocolVersion == '2.0' ? 200 : 100;
+    if (code < min || code > 999 || code == 101) {
+      throw ArgumentError.value(
+        code,
+        'statusCode',
+        'must be $min to 999, not 101',
+      );
+    }
     _statusCode = code;
   }
 
@@ -333,10 +346,12 @@ class NativeResponse implements HttpResponse {
     _size += data.length;
     if (_first == null) {
       _first = data;
-      return;
+    } else {
+      BytesBuilder more = _more ??= (BytesBuilder(copy: false)..add(_first!));
+      more.add(data);
     }
-    BytesBuilder more = _more ??= (BytesBuilder(copy: false)..add(_first!));
-    more.add(data);
+    // like dart:io: with bufferOutput false each part goes out now
+    if (!bufferOutput) _startStream();
   }
 
   @override
@@ -430,6 +445,20 @@ class NativeResponse implements HttpResponse {
     // the server is closed: nothing goes out, so no wait for room
     if (!_request.server.isOpen) markGone();
   }
+
+  /// the app asked for chunked (shelf sets `transfer-encoding: chunked`):
+  /// a body with no length then goes chunked, like dart:io, not with a
+  /// content-length. HTTP/1.1 only, not for an answer with no body. An
+  /// empty body keeps `content-length: 0`, like dart:io.
+  bool _chunkedAsked() =>
+      headers.chunkedTransferEncoding &&
+      _size > 0 &&
+      headers.contentLength < 0 &&
+      _request.protocolVersion == '1.1' &&
+      _request.method != 'HEAD' &&
+      _statusCode >= 200 &&
+      _statusCode != 204 &&
+      _statusCode != 304;
 
   /// Cookie does not check its domain, so a line break there would add a
   /// header. Check before the head is sent.
@@ -570,6 +599,11 @@ class NativeResponse implements HttpResponse {
       _unsent = 0;
       _wake();
       bool trailing = _hasTrailers;
+      if (stream == null && !trailing && _chunkedAsked()) {
+        // no throw: cookies are checked above, and there is no length
+        _startStream();
+        stream = _stream;
+      }
       if (stream == null && trailing) {
         // only the end of a streamed answer (kind 8) carries trailers: the
         // whole body goes as its first part
