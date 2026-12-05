@@ -67,6 +67,7 @@ class NativeResponse implements HttpResponse {
   /// connection after it (the client still waits for a final answer).
   /// HTTP/2 has no 1xx final answer: 200 to 999. Else [ArgumentError].
   set statusCode(int code) {
+    if (_headSent()) return;
     int min = _request.protocolVersion == '2.0' ? 200 : 100;
     if (code < min || code > 999 || code == 101) {
       throw ArgumentError.value(
@@ -75,7 +76,6 @@ class NativeResponse implements HttpResponse {
         'must be $min to 999, not 101',
       );
     }
-    if (_headSent()) return;
     _statusCode = code;
   }
 
