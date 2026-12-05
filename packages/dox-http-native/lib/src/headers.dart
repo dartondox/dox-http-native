@@ -329,7 +329,9 @@ class NativeHeaders implements HttpHeaders {
   bool _special(String name, Object value) {
     if (name == HttpHeaders.contentLengthHeader) {
       if (_locked()) return true;
-      contentLength = value is int ? value : int.parse(_text(value));
+      // shelf sends a list (['12']), like dart:io accepts
+      Object? v = value is Iterable<Object?> ? value.lastOrNull : value;
+      contentLength = v is int ? v : (v == null ? -1 : int.parse(_text(v)));
       return true;
     }
     return false;

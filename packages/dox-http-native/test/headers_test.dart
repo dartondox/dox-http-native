@@ -121,6 +121,14 @@ void main() {
     expect(h.value('x-id'), 'a\tb ~!');
   });
 
+  test('content-length as a list, like shelf sets it', () {
+    NativeHeaders h = NativeHeaders.response(NativeHeaders.empty());
+    h.set('content-length', <String>['12']);
+    expect(h.contentLength, 12);
+    h.set('content-length', <String>[]);
+    expect(h.contentLength, -1);
+  });
+
   test('a bad value keeps the old header', () {
     NativeHeaders h = NativeHeaders.response(NativeHeaders.empty());
     h.set('x-id', 'old');
