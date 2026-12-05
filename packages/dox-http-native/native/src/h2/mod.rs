@@ -35,7 +35,9 @@ use frame::{Error, Frame, Head};
 use hpack::{Decoded, Decoder, encode_field};
 use stream::{Recv, Stream, Streams};
 
-use crate::run::{FileSrc, MAX_HEADERS, Took, escape_target, length_line, parse_len, write_head};
+use crate::run::{
+    FileSrc, MAX_HEADERS, Took, escape_target, has_date_line, length_line, parse_len, write_head,
+};
 use crate::{BODY_END, BODY_PART, FILE_FAILED, FILE_SENT, MAX_HEAD, REQ_HEAD, STREAM_MIN};
 
 /// The client preface (RFC 9113 3.4).
@@ -1714,6 +1716,8 @@ impl H2 {
         else {
             return;
         };
+        // the app's own date (kind bit 11) is in the lines: no second one
+        let date: &[u8] = if has_date_line(&lines) { b"" } else { date };
         self.send_answer(id, status, &lines, body, date, out);
     }
 
