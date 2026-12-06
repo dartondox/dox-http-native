@@ -5111,3 +5111,29 @@ fn http2_request_gone_waits_for_a_held_record() {
     let at = |k: u32| kinds.iter().position(|&x| x == k);
     assert!(at(0) < at(crate::REQUEST_GONE), "{kinds:?}");
 }
+
+/// Bytes after a request head that are no HTTP wait for its answer (a
+/// detached socket may take them), with no busy loop while it waits.
+#[test]
+fn junk_after_a_head_waits_with_no_busy_loop() {
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut s = connect(port);
+    s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n\x16\x03\x01\x00")
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        // no answer: the request waits in Dart
+        let n = core.run(&[], &mut inb, 1000).expect("room");
+        if !records(&inb[..n]).is_empty() {
+            break;
+        }
+        assert!(Instant::now() < end, "no request");
+    }
+    for _ in 0..3 {
+        let _ = core.run(&[], &mut inb, 1000).expect("room");
+        assert!(core.ready.is_empty(), "a busy loop");
+    }
+    let idx = core.conns.iter().next().unwrap().0;
+    assert_eq!(core.conns[idx].slots.len(), 1, "no 400 slot yet");
+}

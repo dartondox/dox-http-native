@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dox_http_native/src/detached.dart';
 import 'package:dox_http_native/src/file.dart';
 import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/request.dart';
@@ -62,21 +63,26 @@ class NativeResponse implements HttpResponse {
 
   @override
   /// 100 to 999, like dart:io (a code that is not 3 digits would break the
-  /// status line), but not `101`: it would make a proxy open a tunnel, so
-  /// it comes only from a WebSocket upgrade. A 1xx answer closes the
-  /// connection after it (the client still waits for a final answer).
-  /// HTTP/2 has no 1xx final answer: 200 to 999. Else [ArgumentError].
+  /// status line). A 1xx answer closes the connection after it (the
+  /// client still waits for a final answer). `101` is only for a head that
+  /// [detachSocket] writes (dart:io's `WebSocketTransformer` does that):
+  /// as a normal answer it would make a proxy open a tunnel, so it goes
+  /// out as 500. HTTP/2 has no 1xx final answer: 200 to 999. Else
+  /// [ArgumentError].
   set statusCode(int code) {
     if (_headSent()) return;
     int min = _request.protocolVersion == '2.0' ? 200 : 100;
-    if (code < min || code > 999 || code == 101) {
-      throw ArgumentError.value(
-        code,
-        'statusCode',
-        'must be $min to 999, not 101',
-      );
+    if (code < min || code > 999) {
+      throw ArgumentError.value(code, 'statusCode', 'must be $min to 999');
     }
     _statusCode = code;
+  }
+
+  /// a 101 that is not a [detachSocket]: 500 (see [statusCode])
+  void _no101() {
+    if (_statusCode == HttpStatus.switchingProtocols) {
+      _statusCode = HttpStatus.internalServerError;
+    }
   }
 
   @override
@@ -438,6 +444,7 @@ class NativeResponse implements HttpResponse {
     List<int> first = takeBody();
     // from now on Rust tells [streamed] when the client is gone
     _request.server.watched.remove(_request.id);
+    _no101();
     _stream = _request.server.startStream(_request, this, first);
     _unsent += first.length;
     // the head is out: later header and status changes are ignored
@@ -546,6 +553,7 @@ class NativeResponse implements HttpResponse {
     _filePath = path;
     // also when the client is gone: each answer goes to Rust (it frees an
     // HTTP/2 stream slot), and Rust says it is gone (STREAM_GONE 0)
+    _no101();
     server.sendFile(_request, this, path, start, length, opened, ptr);
     headers.sent = true;
     return file.future;
@@ -591,6 +599,7 @@ class NativeResponse implements HttpResponse {
       int? stream = _stream;
       // checked before the response is marked closed
       if (stream == null) _checkCookies();
+      if (stream == null) _no101();
       _closed = true;
       NativeHttpServer server = _request.server;
       if (server.goneIds.isNotEmpty) server.goneIds.remove(_request.id);
@@ -669,12 +678,16 @@ class NativeResponse implements HttpResponse {
     return close();
   }
 
+  /// The app takes the connection: see [NativeDetachedSocket]. A buffered
+  /// body that was not sent is dropped.
   @override
-  Future<Socket> detachSocket({bool writeHeaders = true}) {
-    // Rust owns the socket. For a WebSocket use `NativeWebSocket.upgrade`.
-    throw UnsupportedError(
-      'dox_http_native can not detach the socket. '
-      'Use NativeWebSocket.upgrade for a WebSocket.',
-    );
-  }
+  Future<Socket> detachSocket({bool writeHeaders = true}) =>
+      NativeDetachedSocket.detach(
+        this,
+        _request.server,
+        _request.id,
+        _request.connectionInfo,
+        writeHeaders: writeHeaders,
+        http2: _request.protocolVersion == '2.0',
+      );
 }

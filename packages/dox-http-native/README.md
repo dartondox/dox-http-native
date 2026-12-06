@@ -198,7 +198,7 @@ How it works:
 - The server does not agree on compression (permessage-deflate).
 - Dart gets full messages: a `String` for text, a `Uint8List` for binary. They come in the same batches as requests.
 - `NativeWebSocket` implements the `WebSocket` API of `dart:io`.
-- `detachSocket` is not supported.
+- For your own protocol, use `HttpResponse.detachSocket()`. It gives the raw socket (also on TLS). Shelf `hijack` and `WebSocketTransformer.upgrade` of `dart:io` use it.
 - On a graceful `close()`, each open WebSocket gets the close code `1001` (going away).
 
 ## Features
@@ -251,7 +251,7 @@ Answers:
 The server implements the `dart:io` API. These parts are different on purpose. The tests in `test/dart_io/` come from the Dart SDK. Each skipped test there names one of these differences.
 
 - `bindSecure` and `listenOn` do not exist. For TLS, give `tls` to `bind` (see [HTTPS](#https)), or use a proxy that ends TLS. There is no `SecurityContext`, and `request.certificate` is always `null`.
-- There is no `detachSocket` and no `HttpSession`. `connectionsInfo()` and `sessionTimeout` do nothing. `idleTimeout` is an argument of `bind`.
+- There is no `HttpSession`. `detachSocket` works on HTTP/1.1 only. A detach behind pipelined requests, or while the request body still comes, closes the connection. A graceful `close()` closes detached sockets once their bytes are sent. `connectionsInfo()` and `sessionTimeout` do nothing. `idleTimeout` is an argument of `bind`.
 - Rust reads the whole request body before your handler runs. A request that the client cuts short never reaches the handler. The connection closes at once.
 - A custom `reasonPhrase` is not sent. The answer has the standard phrase of the status code.
 - A text body is always UTF-8, also when the content type is missing or has no charset.

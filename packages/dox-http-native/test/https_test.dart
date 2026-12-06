@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dox_http_native/dox_http_native.dart';
 import 'package:http2/http2.dart';
@@ -70,6 +71,13 @@ Future<void> handle(HttpRequest req) async {
       WebSocket ws = await NativeWebSocket.upgrade(req);
       ws.listen(ws.add);
       return;
+    case '/raw':
+      Socket raw = await res.detachSocket(writeHeaders: false);
+      raw.listen((Uint8List b) {
+        raw.add(b);
+        if (b.contains(46)) raw.close();
+      });
+      return;
     default:
       res.write('${req.requestedUri.scheme} ${req.uri.path}');
   }
@@ -131,6 +139,14 @@ void main() {
     onBadCertificate: trusted,
     supportedProtocols: alpn,
   );
+
+  test('detachSocket over TLS: plain bytes for the app', () async {
+    SecureSocket s = await open(<String>['http/1.1']);
+    s.write('GET /raw HTTP/1.1\r\nHost: a\r\n\r\nhi.');
+    String out = await s.cast<List<int>>().transform(latin1.decoder).join();
+    expect(out, 'hi.');
+    s.destroy();
+  });
 
   test('HTTP/1.1 over TLS, with the https scheme', () async {
     expect(await get('/a'), 'https /a');

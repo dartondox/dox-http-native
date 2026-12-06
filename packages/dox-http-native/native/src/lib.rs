@@ -131,6 +131,28 @@
 //! nothing for that long, and closes it (1001) when it stays quiet one
 //! more interval.
 //!
+//! Detached socket (`HttpResponse.detachSocket` of Dart): response kind
+//! 12 for an HTTP/1.1 request. The body is u64 raw id (Dart picks it, with
+//! bit 62 set, so it never meets a ws id). Status 0: no head. Else Rust
+//! writes the head with that status and the header lines, with no
+//! framing (no length, no `transfer-encoding`). Then the connection is
+//! raw: no frames, no codec. Bytes after the request head go to Dart
+//! first. Rust sends the bytes to Dart as WS_BINARY records (id: the raw
+//! id), the end of the client (a half close) as one [RAW_END] record, and
+//! one WS_CLOSED when the connection is gone. They do not count for
+//! [WS_UNACKED]: Dart sends kind 13 (id: the raw id, status 1: stop
+//! reading, 0: read on, 2: close now and drop what waits) for its own
+//! hold. Dart writes with kind 3 (the bytes go out as they are; a
+//! [STREAM_SENT] record with the raw id tells when they reached the
+//! socket, for Dart's write window) and closes with kind 4 (once all is
+//! sent, then a lingering close like HTTP). A `connection: close` or
+//! HTTP/1.0 request does not close a detached socket. Bytes after a
+//! request head that are no HTTP wait (no 400) until its answer: they may
+//! be the socket's. A detach while requests that came after it were
+//! parsed already, while its body still comes, or during a shutdown,
+//! closes the connection: those bytes can not go to Dart. A graceful
+//! shutdown closes a detached socket once its bytes are sent.
+//!
 //! Limits, so a slow side can not make memory grow forever:
 //! - Dart to client: each socket has a queue of messages that Rust did not
 //!   send yet. Over 4 times the max message size (at least 1 MiB) the socket
@@ -166,7 +188,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// Bump when the FFI functions or the record layout change.
-const ABI_VERSION: i32 = 13;
+const ABI_VERSION: i32 = 14;
 /// Max size of the request line plus headers. Bigger gets 431.
 const MAX_HEAD: usize = 16 * 1024;
 const RES_HEAD: usize = 20;
@@ -181,6 +203,8 @@ const MAX_RESERVE: usize = 64 * 1024;
 const WS_TEXT: u32 = 1;
 const WS_BINARY: u32 = 2;
 const WS_CLOSED: u32 = 3;
+/// A detached socket: the client closed its side (flags bits 8 to 15)
+const RAW_END: u32 = 9;
 /// Stream messages to Dart (flags bits 8 to 15): bytes sent, client gone
 const STREAM_SENT: u32 = 4;
 const STREAM_GONE: u32 = 5;

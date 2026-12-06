@@ -101,14 +101,8 @@ void main() {
     expect(await parts.moveNext(), isFalse);
   });
 
-  test('a 1xx answer closes the connection, 101 is refused', () async {
-    Object? refused;
+  test('a 1xx answer closes the connection', () async {
     NativeHttpServer server = await serve((HttpRequest req) {
-      try {
-        req.response.statusCode = 101;
-      } on ArgumentError catch (e) {
-        refused = e;
-      }
       req.response.statusCode = 123;
       req.response.close();
     });
@@ -117,6 +111,17 @@ void main() {
     expect(head(a), startsWith('http/1.1 123'));
     expect(head(a), contains('connection: close'));
     expect(head(a), isNot(contains('transfer-encoding')));
-    expect(refused, isA<ArgumentError>());
+  });
+
+  test('101 goes out only with detachSocket: else as 500', () async {
+    NativeHttpServer server = await serve((HttpRequest req) {
+      req.response.statusCode = 101;
+      req.response.close();
+    });
+    String a = await raw(
+      server.port,
+      'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+    );
+    expect(head(a), startsWith('http/1.1 500'));
   });
 }
