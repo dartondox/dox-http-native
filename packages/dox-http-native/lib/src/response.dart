@@ -91,7 +91,8 @@ class NativeResponse implements HttpResponse {
   @override
   set reasonPhrase(String phrase) {
     if (_headSent()) return;
-    _reasonPhrase = phrase;
+    // a line break would end the status line
+    _reasonPhrase = checkHeaderValue(phrase);
   }
 
   /// true when the head went out (a flush or a streamed body): a status
@@ -105,8 +106,61 @@ class NativeResponse implements HttpResponse {
   @override
   bool bufferOutput = true;
 
+  /// Like dart:io: an answer that is not done when it passes is cut (the
+  /// client sees an error) and [done] completes with an [HttpException].
+  /// Later writes are dropped. An answer with no body (HEAD, 204, 304)
+  /// has a whole head once it is sent, so that client sees no error.
   @override
-  Duration? deadline;
+  Duration? get deadline => _deadline;
+
+  @override
+  set deadline(Duration? d) {
+    _deadlineTimer?.cancel();
+    _deadlineTimer = null;
+    _deadline = d;
+    if (d != null && !_closed && !_gone) _deadlineTimer = Timer(d, _expired);
+  }
+
+  Duration? _deadline;
+  Timer? _deadlineTimer;
+
+  void _expired() {
+    _deadlineTimer = null;
+    // isGone also takes a client that left out of `goneIds`
+    if (_closed || isGone) return;
+    if (_stream == null) {
+      try {
+        _startStream();
+      } catch (_) {
+        // cookies or a body over the length: a 500 instead
+        _cookies?.clear();
+        takeBody();
+        statusCode = HttpStatus.internalServerError;
+        headers.contentLength = -1;
+        _fail(const HttpException('The response deadline passed'));
+        end();
+        // later writes are dropped, a running addStream stops
+        _cut = true;
+        markGone();
+        return;
+      }
+    }
+    // later writes and close() are dropped
+    _cut = true;
+    _request.server.endStream(_stream!, ok: false);
+    _fail(const HttpException('The response deadline passed'));
+    markGone();
+  }
+
+  /// Completes [done] with [error]. Nobody waits yet: a later `done` or
+  /// close() gets it, and an unread one is not an uncaught error.
+  void _fail(Object error) {
+    if (_done == null) (_done = Completer<HttpResponse>()).future.ignore();
+    addError(error);
+  }
+
+  /// the deadline cut the answer: [end] sends nothing more
+  bool _cut = false;
 
   List<Cookie>? _cookies;
 
@@ -280,6 +334,7 @@ class NativeResponse implements HttpResponse {
 
   /// Completes [done], once.
   void _complete() {
+    _deadlineTimer?.cancel();
     // also when only [gone] put this response in `watched`
     _request.server.watched.remove(_request.id);
     Completer<HttpResponse>? done = _done;
@@ -304,11 +359,23 @@ class NativeResponse implements HttpResponse {
   @override
   set contentLength(int length) => headers.contentLength = length;
 
+  /// Starts as the one of the request, like dart:io (Rust closes after a
+  /// request with `Connection: close` either way).
   @override
-  bool get persistentConnection => headers.persistentConnection;
+  bool get persistentConnection =>
+      _persistent ??
+      (headers[HttpHeaders.connectionHeader] == null
+          ? _request.persistentConnection
+          : headers.persistentConnection);
+
+  bool? _persistent;
 
   @override
-  set persistentConnection(bool keep) => headers.persistentConnection = keep;
+  set persistentConnection(bool keep) {
+    headers.persistentConnection = keep;
+    // after the head is out the change is ignored (see headers.sent)
+    if (!headers.sent) _persistent = keep;
+  }
 
   @override
   HttpConnectionInfo? get connectionInfo => _request.connectionInfo;
@@ -328,7 +395,11 @@ class NativeResponse implements HttpResponse {
 
   @override
   void add(List<int> data) {
-    if (_closed) throw StateError('StreamSink is closed');
+    if (_closed) {
+      // the deadline cut the answer: dropped, like for a gone client
+      if (_cut) return;
+      throw StateError('StreamSink is closed');
+    }
     // the client is gone: drop it, like the bytes of a closed socket
     if (data.isEmpty || _gone) return;
     checkBytes(data);
@@ -385,8 +456,13 @@ class NativeResponse implements HttpResponse {
     done.completeError(error, stackTrace);
   }
 
+  /// Completes with this response, like dart:io. The future is a
+  /// `Future<Object?>`, so a `catchError` handler that returns nothing works.
   @override
-  Future<void> addStream(Stream<List<int>> stream) async {
+  Future<void> addStream(Stream<List<int>> stream) =>
+      _addStream(stream).then<Object?>(_self);
+
+  Future<void> _addStream(Stream<List<int>> stream) async {
     StreamIterator<List<int>> source = _source = StreamIterator<List<int>>(
       stream,
     );
@@ -535,7 +611,10 @@ class NativeResponse implements HttpResponse {
     int length, [
     NativeFile? opened,
   ]) {
-    if (_closed) throw StateError('StreamSink is closed');
+    if (_closed) {
+      if (_cut) return Future<void>.value();
+      throw StateError('StreamSink is closed');
+    }
     if (headers.sent || _size > 0 || _source != null) {
       throw StateError('addFile: the response has a body already');
     }
@@ -570,19 +649,24 @@ class NativeResponse implements HttpResponse {
   /// there), so a fast writer that awaits it keeps memory small. After
   /// [close], when the client is gone, or while [addStream] runs it does
   /// nothing. A response that never calls flush is sent as before.
+  /// Completes with this response, like dart:io (see [addStream]).
   @override
   Future<void> flush() {
-    if (_closed || _gone || _source != null) return Future<void>.value();
+    if (_closed || _gone || _source != null) {
+      return Future<Object?>.value(this);
+    }
     if (_stream == null) {
       try {
         _startStream();
       } catch (e, s) {
-        return Future<void>.error(e, s);
+        return Future<Object?>.error(e, s);
       }
     }
-    if (_gone || _unsent <= window) return Future<void>.value();
-    return (_room ??= Completer<void>()).future;
+    if (_gone || _unsent <= window) return Future<Object?>.value(this);
+    return (_room ??= Completer<void>()).future.then<Object?>(_self);
   }
+
+  Object? _self(void _) => this;
 
   @override
   Future<HttpResponse> close() {
@@ -596,6 +680,11 @@ class NativeResponse implements HttpResponse {
   /// (fewer bytes than the content length) still goes to [done].
   void end() {
     if (!_closed) {
+      _deadlineTimer?.cancel();
+      if (_cut) {
+        _closed = true;
+        return;
+      }
       int? stream = _stream;
       // checked before the response is marked closed
       if (stream == null) _checkCookies();
@@ -632,8 +721,7 @@ class NativeResponse implements HttpResponse {
           'Content size below specified contentLength. '
           '${_length - _left} bytes written but expected $_length.',
         );
-        _done ??= Completer<HttpResponse>();
-        addError(error);
+        _fail(error);
         return;
       } else {
         _request.server.endStream(

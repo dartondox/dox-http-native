@@ -838,6 +838,9 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// true while [_line] drops the `content-type` line, see [_headerLines]
   bool _skipType = false;
 
+  /// the names of `preserveHeaderCase` while [_line] writes the headers
+  Map<String, String>? _wireCase;
+
   void _line(String name, String value) {
     if (_skipType && name == HttpHeaders.contentTypeHeader) return;
     if (name == HttpHeaders.contentLengthHeader ||
@@ -852,6 +855,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         value.toLowerCase().contains('close')) {
       _closeLine = true;
     }
+    name = _wireCase?[name] ?? name;
     _ensure(name.length + value.length + 4);
     Uint8List o = _out;
     int at = _len;
@@ -875,7 +879,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       h.forEachLine((String name, String value) {
         // Rust sends its own `date`, as for the lines that `_line` skips
         if (name == HttpHeaders.dateHeader) return;
-        sb.add('$name: $value\r\n'.codeUnits);
+        sb.add('${h.preservedCase?[name] ?? name}: $value\r\n'.codeUnits);
       });
       _defaultLines = sb.takeBytes();
       _defaultVersion = h.version;
@@ -896,7 +900,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
             name == HttpHeaders.dateHeader) {
           return;
         }
-        sb.add('$name: $value\r\n'.codeUnits);
+        sb.add('${h.preservedCase?[name] ?? name}: $value\r\n'.codeUnits);
       });
       _untypedLines = sb.takeBytes();
       _untypedVersion = h.version;
@@ -919,7 +923,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
             name == HttpHeaders.dateHeader) {
           return;
         }
-        sb.add('$name: $value\r\n'.codeUnits);
+        sb.add('${h.preservedCase?[name] ?? name}: $value\r\n'.codeUnits);
       });
       sb.add('${HttpHeaders.contentTypeHeader}: $type\r\n'.codeUnits);
       _typedLines = sb.takeBytes();
@@ -966,6 +970,10 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     _dateLine = false;
     NativeHeaders headers = res.headers;
     HeaderLines? extra = res.headerLines;
+    _wireCase = headers.preservedCase;
+    // a custom reason phrase: the first line, with no name (see lib.rs)
+    String reason = res.reasonPhrase;
+    if (reason.isNotEmpty) _raw(Uint8List.fromList(':$reason\r\n'.codeUnits));
     if (extra != null && extra.hasContentType) {
       // the content type of the lines replaces the one of the headers
       if (headers.isShared || headers.sharedType != null) {
@@ -989,6 +997,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         headers.forEachLine(_line);
       }
     }
+    _wireCase = null;
     if (extra != null) _raw(extra.bytes);
     if (_varyLine) _raw(_varyBytes);
     if (_encodingLine) _raw(_encodingBytes);
@@ -1259,7 +1268,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       return false;
     }
     if (!_varies(headers[HttpHeaders.varyHeader])) {
-      headers.add(HttpHeaders.varyHeader, 'Accept-Encoding');
+      // keeps the case of an app `Vary` (preserveHeaderCase)
+      String? name = headers.preservedCase?[HttpHeaders.varyHeader];
+      headers.add(
+        name ?? HttpHeaders.varyHeader,
+        'Accept-Encoding',
+        preserveHeaderCase: name != null,
+      );
     }
     if (!encode ||
         !_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {

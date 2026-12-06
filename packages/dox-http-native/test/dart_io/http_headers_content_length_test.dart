@@ -68,16 +68,10 @@ void main() {
       expect(r.headers.value(HttpHeaders.transferEncodingHeader), isNull);
       expect(r.headers.chunkedTransferEncoding, isFalse);
     });
-    test(
-      '$method request defaults: contentLength is -1',
-      () async {
-        HttpRequest r = await roundTrip(method, (_) {}, drain: false);
-        expect(r.contentLength, -1);
-      },
-      skip:
-          'dox_http_native: request.contentLength is 0, not -1, with no '
-          'Content-Length header',
-    );
+    test('$method request defaults: contentLength is -1', () async {
+      HttpRequest r = await roundTrip(method, (_) {}, drain: false);
+      expect(r.contentLength, -1);
+    });
 
     test('$method with contentLength 10 and a body', () async {
       HttpRequest r = await roundTrip(method, (HttpClientRequest req) {

@@ -37,7 +37,8 @@
 //! thread (Dart sets `content-encoding`). Kind bit 9 (0x200): the header
 //! lines hold `connection: close`. Kind bit 11 (0x800, also on kinds 6
 //! and 11): the header lines hold the app's `date`, Rust adds none. A
-//! 1xx answer closes the connection after it. Kinds 1 to 5 and 9 are for WebSockets, see
+//! first line `:<phrase>` (no name) is a custom reason phrase of the
+//! status line (HTTP/2 drops it). A 1xx answer closes the connection after it. Kinds 1 to 5 and 9 are for WebSockets, see
 //! below. Kind 11 is a file answer, see below.
 //!
 //! Streamed body: kind 6 is an HTTP answer whose body comes in parts. Its

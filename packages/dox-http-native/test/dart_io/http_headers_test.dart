@@ -81,17 +81,13 @@ void main() {
       expect(headers.value(name), 'xxx');
       expect(get(headers), isNull);
     });
-    test(
-      '$name: add replaces the value',
-      skip: 'dox_http_native: add() on a date header appends a second value',
-      () {
-        HttpHeaders headers = fresh();
-        put(headers, date1);
-        headers.add(name, httpDate2);
-        expect(headers[name]!.length, 1);
-        expect(get(headers), date2);
-      },
-    );
+    test('$name: add replaces the value', () {
+      HttpHeaders headers = fresh();
+      put(headers, date1);
+      headers.add(name, httpDate2);
+      expect(headers[name]!.length, 1);
+      expect(get(headers), date2);
+    });
   }
 
   dateTest(
@@ -110,65 +106,61 @@ void main() {
     (HttpHeaders h, DateTime? d) => h.ifModifiedSince = d,
   );
 
-  test(
-    'host',
-    skip: 'dox_http_native: headers.port = 80 leaves :80 in the Host value',
-    () {
-      String host = 'www.google.com';
-      HttpHeaders headers = fresh();
-      expect(headers.host, isNull);
-      expect(headers.port, isNull);
-      headers.host = host;
-      expect(headers.value(HttpHeaders.hostHeader), host);
-      headers.port = 1234;
-      expect(headers.value(HttpHeaders.hostHeader), '$host:1234');
-      headers.port = HttpClient.defaultHttpPort;
-      expect(headers.value(HttpHeaders.hostHeader), host);
+  test('host', () {
+    String host = 'www.google.com';
+    HttpHeaders headers = fresh();
+    expect(headers.host, isNull);
+    expect(headers.port, isNull);
+    headers.host = host;
+    expect(headers.value(HttpHeaders.hostHeader), host);
+    headers.port = 1234;
+    expect(headers.value(HttpHeaders.hostHeader), '$host:1234');
+    headers.port = HttpClient.defaultHttpPort;
+    expect(headers.value(HttpHeaders.hostHeader), host);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, host);
-      expect(headers.host, host);
-      expect(headers.port, HttpClient.defaultHttpPort);
-      headers.add(HttpHeaders.hostHeader, '$host:4567');
-      expect(headers[HttpHeaders.hostHeader]!.length, 1);
-      expect(headers.host, host);
-      expect(headers.port, 4567);
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, host);
+    expect(headers.host, host);
+    expect(headers.port, HttpClient.defaultHttpPort);
+    headers.add(HttpHeaders.hostHeader, '$host:4567');
+    expect(headers[HttpHeaders.hostHeader]!.length, 1);
+    expect(headers.host, host);
+    expect(headers.port, 4567);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, '$host:xxx');
-      expect(headers.value(HttpHeaders.hostHeader), '$host:xxx');
-      expect(headers.host, host);
-      expect(headers.port, isNull);
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, '$host:xxx');
+    expect(headers.value(HttpHeaders.hostHeader), '$host:xxx');
+    expect(headers.host, host);
+    expect(headers.port, isNull);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, ':1234');
-      expect(headers.value(HttpHeaders.hostHeader), ':1234');
-      expect(headers.host, isNull);
-      expect(headers.port, 1234);
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, ':1234');
+    expect(headers.value(HttpHeaders.hostHeader), ':1234');
+    expect(headers.host, isNull);
+    expect(headers.port, 1234);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, '123.45.67.89:1234');
-      expect(headers.host, '123.45.67.89');
-      expect(headers.port, 1234);
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, '123.45.67.89:1234');
+    expect(headers.host, '123.45.67.89');
+    expect(headers.port, 1234);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, '[2001:db8::1]:1234');
-      expect(headers.host, '[2001:db8::1]');
-      expect(headers.port, 1234);
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, '[2001:db8::1]:1234');
+    expect(headers.host, '[2001:db8::1]');
+    expect(headers.port, 1234);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, '[2001:db8::1]');
-      expect(headers.host, '[2001:db8::1]');
-      expect(headers.port, HttpClient.defaultHttpPort);
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, '[2001:db8::1]');
+    expect(headers.host, '[2001:db8::1]');
+    expect(headers.port, HttpClient.defaultHttpPort);
 
-      headers = fresh();
-      headers.add(HttpHeaders.hostHeader, '[2001:db8::1]:xxx');
-      expect(headers.host, '[2001:db8::1]');
-      expect(headers.port, isNull);
-    },
-  );
+    headers = fresh();
+    headers.add(HttpHeaders.hostHeader, '[2001:db8::1]:xxx');
+    expect(headers.host, '[2001:db8::1]');
+    expect(headers.port, isNull);
+  });
 
-  test('transfer encoding', skip: 'dox_http_native: chunkedTransferEncoding on a response is not stored as a header, Rust sets the framing', () {
+  test('transfer encoding', () {
     void chunked(HttpHeaders h) {
       expect(h['transfer-encoding'], <String>['chunked']);
       expect(h.chunkedTransferEncoding, isTrue);
@@ -227,7 +219,7 @@ void main() {
     expect(total, 3);
   });
 
-  test('content length', skip: 'dox_http_native: a bad content-length throws FormatException (not HttpException), a list value is not accepted', () {
+  test('content length', () {
     HttpHeaders headers = fresh();
     headers.set('content-length', <String>['256']);
     expect(headers.contentLength, 256);
@@ -291,7 +283,7 @@ void main() {
     }
   });
 
-  test('invalid field names', skip: 'dox_http_native: remove and removeAll with a bad name do not throw (add and set do)', () {
+  test('invalid field names', () {
     for (String field in <String>['\r', '\n', ',', 'test\x00']) {
       HttpHeaders headers = fresh();
       expect(() => headers.add(field, 'value'), throwsFormatException);
@@ -301,7 +293,7 @@ void main() {
     }
   });
 
-  test('invalid field values', skip: 'dox_http_native: remove with a bad value does not throw (add and set do)', () {
+  test('invalid field values', () {
     for (Object value in <Object>['\r', '\n', 'test\x00']) {
       HttpHeaders headers = fresh();
       expect(() => headers.add('field', value), throwsFormatException);
@@ -401,20 +393,38 @@ void main() {
     headers.add('Foo', 'Foo', preserveHeaderCase: true);
     expect(headers['Foo']![0], 'Foo');
     expect(headers.toString(), contains('Foo:'));
-  }, skip: 'dox_http_native: header names are always lower case');
+  });
 
-  test(
-    'no folding',
-    () {
-      HttpHeaders headers = fresh();
-      headers.add('a', 'b');
-      headers.add('a', 'c');
-      headers.add('a', 'd');
-      headers.noFolding('A');
-      String str = headers.toString();
-      expect(str, contains(': b'));
-      expect(str, contains(': c'));
-    },
-    skip: 'dox_http_native: noFolding is a no-op, headers.toString has no wire format',
-  );
+  test('no folding', () {
+    HttpHeaders headers = fresh();
+    headers.add('a', 'b');
+    headers.add('a', 'c');
+    headers.add('a', 'd');
+    headers.noFolding('A');
+    String str = headers.toString();
+    expect(str, contains(': b'));
+    expect(str, contains(': c'));
+  });
+
+  test('header case: dropped by a plain set, removeAll and clear', () {
+    NativeHeaders headers = fresh();
+    headers.set('X-Foo', '1', preserveHeaderCase: true);
+    expect(headers.toString(), contains('X-Foo: 1'));
+    headers.set('x-foo', '2');
+    expect(headers.toString(), contains('x-foo: 2'));
+    headers.add('X-Foo', '3', preserveHeaderCase: true);
+    headers.removeAll('x-foo');
+    headers.add('x-foo', '4');
+    expect(headers.toString(), contains('x-foo: 4'));
+  });
+
+  test('header case: the case of the defaults stays after a change', () {
+    NativeHeaders defaults = NativeHeaders.empty()
+      ..set('X-Frame-Options', 'DENY', preserveHeaderCase: true);
+    NativeHeaders headers = NativeHeaders.response(defaults)..set('a', 'b');
+    expect(headers.toString(), contains('X-Frame-Options: DENY'));
+    headers.set('Other', 'c', preserveHeaderCase: true);
+    // the defaults keep their own map
+    expect(defaults.toString(), isNot(contains('Other')));
+  });
 }

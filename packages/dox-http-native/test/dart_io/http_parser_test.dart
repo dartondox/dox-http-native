@@ -764,8 +764,33 @@ void main() {
     });
     test(
       'bytes after an upgrade request are protocol data (unparsedLength 10)',
-      () {},
-      skip: 'dox_http_native: there is no detachSocket; bytes after a request that is no WebSocket upgrade are parsed as the next request',
+      () async {
+        Completer<String> got = Completer<String>();
+        NativeHttpServer server = await serve((HttpRequest request) async {
+          Socket socket = await request.response.detachSocket(
+            writeHeaders: false,
+          );
+          List<int> bytes = <int>[];
+          socket.listen((List<int> b) {
+            bytes.addAll(b);
+            if (bytes.length >= 10 && !got.isCompleted) {
+              got.complete(latin1.decode(bytes));
+              socket.destroy();
+            }
+          });
+        });
+        await raw(
+          server.port,
+          'GET /irc HTTP/1.1\r\nUpgrade: irc/1.2\r\n'
+          'Connection: Upgrade\r\n\r\n0123456789',
+          wait: const Duration(milliseconds: 500),
+        );
+        expect(
+          await got.future.timeout(const Duration(seconds: 5)),
+          '0123456789',
+        );
+        await server.close(force: true);
+      },
     );
   });
 }

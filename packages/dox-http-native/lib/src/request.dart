@@ -284,7 +284,10 @@ class NativeRequest extends Stream<Uint8List> implements HttpRequest {
   @override
   int get contentLength => isStreamed
       ? headers.contentLength
-      : (headers.chunkedTransferEncoding ? -1 : _body.length);
+      : (headers.chunkedTransferEncoding
+            ? -1
+            // no body: -1 without a Content-Length, like dart:io
+            : (_body.isEmpty ? headers.contentLength : _body.length));
 
   @override
   Uri get requestedUri {

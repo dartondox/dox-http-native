@@ -102,6 +102,7 @@ class NativeHeaders implements HttpHeaders {
       _http10 = false,
       _map = defaults._entries,
       _noFold = defaults._noFold,
+      _case = defaults._case,
       _shared = true;
 
   /// An empty, mutable set (the server defaults).
@@ -269,6 +270,9 @@ class NativeHeaders implements HttpHeaders {
     if (name == HttpHeaders.contentLengthHeader && _mutable) {
       return _contentLength < 0 ? null : <String>['$_contentLength'];
     }
+    if (name == HttpHeaders.transferEncodingHeader && _mutable) {
+      return _chunked ? <String>['chunked'] : null;
+    }
     return _get(name);
   }
 
@@ -284,12 +288,51 @@ class NativeHeaders implements HttpHeaders {
 
   @override
   void add(String name, Object value, {bool preserveHeaderCase = false}) {
-    name = _checkName(name.toLowerCase());
-    if (_special(name, value, true)) return;
+    String lower = _checkName(name.toLowerCase());
+    if (_single(lower)) {
+      return set(name, value, preserveHeaderCase: preserveHeaderCase);
+    }
+    if (_special(lower, value, true)) return;
     // check all values first: a bad one changes nothing
     List<String> values = _values(value);
-    (_own()[name] ??= <String>[]).addAll(values);
+    (_own()[lower] ??= <String>[]).addAll(values);
+    _keepCase(lower, name, preserveHeaderCase);
   }
+
+  /// headers with one value, like dart:io: add replaces the value
+  static bool _single(String name) {
+    switch (name) {
+      case HttpHeaders.dateHeader ||
+          HttpHeaders.expiresHeader ||
+          HttpHeaders.ifModifiedSinceHeader ||
+          HttpHeaders.hostHeader ||
+          HttpHeaders.contentTypeHeader:
+        return true;
+    }
+    return false;
+  }
+
+  /// Like dart:io: with [preserve] the case of [original] is kept for the
+  /// wire (HTTP/1.1) and [toString], without it the case is dropped.
+  void _keepCase(String name, String original, bool preserve) {
+    if (!_mutable || sent) return;
+    Map<String, String>? map = _case;
+    if (preserve && name != original) {
+      // a new map: the one of the server defaults is shared
+      if (map?[name] != original) {
+        _case = <String, String>{...?map, name: original};
+      }
+    } else if (map != null && map.containsKey(name)) {
+      _case = <String, String>{...map}..remove(name);
+    }
+  }
+
+  /// the case of the names that were set with `preserveHeaderCase`: the
+  /// wire name of each lower case name, or null
+  Map<String, String>? get preservedCase => _case;
+  Map<String, String>? _case;
+
+  String _wireName(String name) => _case?[name] ?? name;
 
   /// the checked text of a value or of each value of a list
   static List<String> _values(Object value) {
@@ -326,11 +369,12 @@ class NativeHeaders implements HttpHeaders {
 
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {
-    name = _checkName(name.toLowerCase());
-    if (_special(name, value)) return;
+    String lower = _checkName(name.toLowerCase());
+    if (_special(lower, value)) return;
     // check first, so a bad value keeps the old one
     List<String> values = _values(value);
-    _own()[name] = values;
+    _own()[lower] = values;
+    _keepCase(lower, name, preserveHeaderCase);
   }
 
   /// content-length is kept as a number, like dart:io.
@@ -341,11 +385,12 @@ class NativeHeaders implements HttpHeaders {
       return true;
     }
     if (name == HttpHeaders.transferEncodingHeader && _mutable) {
-      // like dart:io: chunked turns chunkedTransferEncoding on. The line is
-      // kept for reads; the server writes its own framing.
-      if ('$value'.toLowerCase().contains('chunked') && !_locked()) {
-        _chunked = true;
-      }
+      // like dart:io: kept as chunkedTransferEncoding, not as a line (the
+      // server writes its own framing)
+      if (_locked()) return true;
+      bool chunked = _values(value).any(_isChunked);
+      if (chunked || !add) _chunked = chunked;
+      return true;
     }
     return false;
   }
@@ -361,7 +406,12 @@ class NativeHeaders implements HttpHeaders {
     return n;
   }
 
+  static bool _isChunked(String v) => v.toLowerCase().contains('chunked');
+
   static int _digits(Object? v) {
+    if (v is! int && v is! String) {
+      throw HttpException('Unexpected type for header named content-length');
+    }
     if (v is int && v >= 0) return v;
     if (v is String && v.isNotEmpty) {
       bool ok = true;
@@ -381,9 +431,14 @@ class NativeHeaders implements HttpHeaders {
 
   @override
   void remove(String name, Object value) {
-    name = name.toLowerCase();
+    name = _checkName(name.toLowerCase());
+    _values(value);
     if (name == HttpHeaders.contentLengthHeader) {
       contentLength = -1;
+      return;
+    }
+    if (name == HttpHeaders.transferEncodingHeader && _mutable) {
+      if (_isChunked(_text(value))) chunkedTransferEncoding = false;
       return;
     }
     List<String>? values = _own()[name];
@@ -394,18 +449,24 @@ class NativeHeaders implements HttpHeaders {
 
   @override
   void removeAll(String name) {
-    name = name.toLowerCase();
+    name = _checkName(name.toLowerCase());
     if (name == HttpHeaders.contentLengthHeader) {
       contentLength = -1;
       return;
     }
+    if (name == HttpHeaders.transferEncodingHeader && _mutable) {
+      chunkedTransferEncoding = false;
+      return;
+    }
     _own().remove(name);
+    _keepCase(name, name, false);
   }
 
   @override
   void clear() {
     if (_locked()) return;
     _own().clear();
+    _case = null;
     _contentLength = -1;
     _chunked = false;
   }
@@ -415,6 +476,9 @@ class NativeHeaders implements HttpHeaders {
     _entries.forEach(action);
     if (_mutable && _contentLength >= 0) {
       action(HttpHeaders.contentLengthHeader, <String>['$_contentLength']);
+    }
+    if (_mutable && _chunked) {
+      action(HttpHeaders.transferEncodingHeader, <String>['chunked']);
     }
   }
 
@@ -568,12 +632,14 @@ class NativeHeaders implements HttpHeaders {
   String? get host {
     String? v = value(HttpHeaders.hostHeader);
     if (v == null) return null;
+    // like dart:io: an IPv6 host keeps its brackets, no host is null
     if (v.startsWith('[')) {
       int end = v.indexOf(']');
-      return end < 0 ? v : v.substring(1, end);
+      return end < 0 ? v : v.substring(0, end + 1);
     }
     int colon = v.indexOf(':');
-    return colon < 0 ? v : v.substring(0, colon);
+    String h = colon < 0 ? v : v.substring(0, colon);
+    return h.isEmpty ? null : h;
   }
 
   @override
@@ -581,7 +647,9 @@ class NativeHeaders implements HttpHeaders {
     if (host == null) {
       removeAll(HttpHeaders.hostHeader);
     } else {
-      set(HttpHeaders.hostHeader, port == null ? host : '$host:$port');
+      int? p = port;
+      bool plain = p == null || p == HttpClient.defaultHttpPort;
+      set(HttpHeaders.hostHeader, plain ? host : '$host:$p');
     }
   }
 
@@ -590,14 +658,19 @@ class NativeHeaders implements HttpHeaders {
     String? v = value(HttpHeaders.hostHeader);
     if (v == null) return null;
     int colon = v.lastIndexOf(':');
-    if (colon < 0 || colon < v.lastIndexOf(']')) return null;
+    // no port: the default, like dart:io
+    if (colon < 0 || colon < v.lastIndexOf(']')) {
+      return HttpClient.defaultHttpPort;
+    }
     return int.tryParse(v.substring(colon + 1));
   }
 
   @override
   set port(int? port) {
     String? h = host;
-    if (h != null) set(HttpHeaders.hostHeader, port == null ? h : '$h:$port');
+    if (h == null) return;
+    bool plain = port == null || port == HttpClient.defaultHttpPort;
+    set(HttpHeaders.hostHeader, plain ? h : '$h:$port');
   }
 
   @override
@@ -605,7 +678,7 @@ class NativeHeaders implements HttpHeaders {
     StringBuffer sb = StringBuffer();
     forEach((String name, List<String> values) {
       for (String v in values) {
-        sb.write('$name: $v\n');
+        sb.write('${_wireName(name)}: $v\n');
       }
     });
     return sb.toString();

@@ -1095,11 +1095,17 @@ fn render_head(
         b'0' + (status % 10) as u8,
         b' ',
     ]);
-    let reason = tungstenite::http::StatusCode::from_u16(status)
-        .ok()
-        .and_then(|s| s.canonical_reason())
-        .unwrap_or("");
-    buf.extend_from_slice(reason.as_bytes());
+    let (reason, lines) = reason_line(lines);
+    match reason {
+        Some(r) => buf.extend_from_slice(r),
+        None => buf.extend_from_slice(
+            tungstenite::http::StatusCode::from_u16(status)
+                .ok()
+                .and_then(|s| s.canonical_reason())
+                .unwrap_or("")
+                .as_bytes(),
+        ),
+    }
     buf.extend_from_slice(b"\r\n");
     buf.extend_from_slice(lines);
     buf.extend_from_slice(extra);
@@ -1120,6 +1126,20 @@ fn render_head(
         buf.extend_from_slice(b"connection: keep-alive\r\n");
     }
     buf.extend_from_slice(b"\r\n");
+}
+
+/// Splits a custom reason phrase from the header lines: a first line
+/// `:<phrase>\r\n` (no header name starts with `:`). HTTP/2 drops it.
+fn reason_line(lines: &[u8]) -> (Option<&[u8]>, &[u8]) {
+    if lines.first() != Some(&b':') {
+        return (None, lines);
+    }
+    let end = lines
+        .iter()
+        .position(|&c| c == b'\n')
+        .unwrap_or(lines.len());
+    let rest = &lines[(end + 1).min(lines.len())..];
+    (Some(lines[1..end].trim_ascii_end()), rest)
 }
 
 /// Writes `n` in decimal, like `write!(buf, "{n}")` with no formatter.

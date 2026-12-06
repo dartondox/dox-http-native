@@ -12,30 +12,24 @@ import 'package:test/test.dart';
 import 'util.dart';
 
 void main() {
-  test(
-    'flush and addStream complete with the response',
-    () async {
-      Completer<List<Object?>> got = Completer<List<Object?>>();
-      NativeHttpServer server = await serve((HttpRequest request) async {
-        HttpResponse response = request.response;
-        Object? flushed = await response.flush();
-        Object? added = await response.addStream(
-          Stream<List<int>>.fromIterable(<List<int>>[
-            <int>[1],
-          ]),
-        );
-        await response.close();
-        got.complete(<Object?>[flushed, added, response]);
-      });
-      await raw(server.port, 'GET / HTTP/1.1\r\nConnection: close\r\n\r\n');
-      List<Object?> v = await got.future;
-      expect(v[0], same(v[2]));
-      expect(v[1], same(v[2]));
-    },
-    skip:
-        'dox_http_native: flush and addStream complete with null, not the '
-        'response',
-  );
+  test('flush and addStream complete with the response', () async {
+    Completer<List<Object?>> got = Completer<List<Object?>>();
+    NativeHttpServer server = await serve((HttpRequest request) async {
+      HttpResponse response = request.response;
+      Object? flushed = await response.flush();
+      Object? added = await response.addStream(
+        Stream<List<int>>.fromIterable(<List<int>>[
+          <int>[1],
+        ]),
+      );
+      await response.close();
+      got.complete(<Object?>[flushed, added, response]);
+    });
+    await raw(server.port, 'GET / HTTP/1.1\r\nConnection: close\r\n\r\n');
+    List<Object?> v = await got.future;
+    expect(v[0], same(v[2]));
+    expect(v[1], same(v[2]));
+  });
 
   for (bool closeRequest in <bool>[false, true]) {
     test('HTTP/1.0 close (closeRequest: $closeRequest)', () async {

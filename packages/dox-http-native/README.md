@@ -253,21 +253,15 @@ The server implements the `dart:io` API. These parts are different on purpose. T
 - `bindSecure` and `listenOn` do not exist. For TLS, give `tls` to `bind` (see [HTTPS](#https)), or use a proxy that ends TLS. There is no `SecurityContext`, and `request.certificate` is always `null`.
 - There is no `HttpSession`. `detachSocket` works on HTTP/1.1 only. A detach behind pipelined requests, or while the request body still comes, closes the connection. A graceful `close()` closes detached sockets once their bytes are sent. `connectionsInfo()` and `sessionTimeout` do nothing. `idleTimeout` is an argument of `bind`.
 - Rust reads the whole request body before your handler runs. A request that the client cuts short never reaches the handler. The connection closes at once.
-- A custom `reasonPhrase` is not sent. The answer has the standard phrase of the status code.
 - A text body is always UTF-8, also when the content type is missing or has no charset.
-- `HttpResponse.deadline` has no effect.
-- `bufferOutput` has no effect. A buffered body goes out on `close`. Use `flush()` to start the answer at once. `addStream` starts the answer after 64 KB or on `flush()`.
-- The server sets `Content-Length` and the framing from the real body. A `contentLength` that is too small for a buffered body does not throw. The answer has the real length. `Transfer-Encoding` that your handler sets is ignored.
-- The server sends its own `Date` header. A `Date` header that your handler sets is ignored.
+- With `bufferOutput` on (the default), a body of any size waits for `close`. Use `flush()` to start the answer at once. `addStream` starts the answer after 64 KB or on `flush()`. With `bufferOutput` off, each part goes out at once.
+- The server sets `Content-Length` and the framing from the real body. A `contentLength` that is too small for a buffered body does not throw. The answer has the real length. `Transfer-Encoding: chunked` from your handler turns on chunked coding. Other codings are ignored.
 - A `HEAD` answer with no body keeps the `contentLength` that your handler set.
 - An HTTP/1.0 request with `Connection: keep-alive` can stay open, when the answer has a length.
-- `request.contentLength` is the length of the body. It is `0`, not `-1`, when there is no `Content-Length` header.
 - A request header value is not split on commas. You get one list entry for each header line.
-- `response.persistentConnection` is `true` until you set it. The server still closes the connection after a request with `Connection: close`.
 - `requestedUri` does not use `x-forwarded-proto` or `x-forwarded-host`. A client can send them.
-- A header name is always lower case. `preserveHeaderCase` and `noFolding` have no effect.
+- A header name is lower case, also in `headers.toString()`, unless you set it with `preserveHeaderCase: true`. HTTP/2 sends all names in lower case.
 - A folded request header (obs-fold) gets `400`.
-- `flush()` and `addStream()` complete with `null`, not with the response.
 - A failed `addStream` before the head goes out gives a `500` with no body. dart:io cuts the connection. After the head, both cut the connection.
 - `response.add` and `webSocket.add` throw an `ArgumentError` for a value that is not a byte. `dart:io` fails `done`.
 - `NativeWebSocket.upgrade` takes a `protocol`, not a `protocolSelector`. As in dart:io, a `protocol` that the client did not offer gives a `500` and a `WebSocketException`. When the client offers no protocol, the answer has no protocol.
