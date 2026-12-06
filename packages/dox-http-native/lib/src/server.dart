@@ -1268,7 +1268,13 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
       return false;
     }
     if (!_varies(headers[HttpHeaders.varyHeader])) {
-      headers.add(HttpHeaders.varyHeader, 'Accept-Encoding');
+      // keeps the case of an app `Vary` (preserveHeaderCase)
+      String? name = headers.preservedCase?[HttpHeaders.varyHeader];
+      headers.add(
+        name ?? HttpHeaders.varyHeader,
+        'Accept-Encoding',
+        preserveHeaderCase: name != null,
+      );
     }
     if (!encode ||
         !_acceptsGzip(req.headers.value(HttpHeaders.acceptEncodingHeader))) {

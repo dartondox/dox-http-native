@@ -126,7 +126,8 @@ class NativeResponse implements HttpResponse {
 
   void _expired() {
     _deadlineTimer = null;
-    if (_closed || _gone) return;
+    // isGone also takes a client that left out of `goneIds`
+    if (_closed || isGone) return;
     if (_stream == null) {
       try {
         _startStream();
@@ -136,24 +137,26 @@ class NativeResponse implements HttpResponse {
         takeBody();
         statusCode = HttpStatus.internalServerError;
         headers.contentLength = -1;
+        _fail(const HttpException('The response deadline passed'));
         end();
-        // a running addStream stops, later writes are dropped
+        // later writes are dropped, a running addStream stops
+        _cut = true;
         markGone();
         return;
       }
     }
-    // not closed: like a gone client, later writes and close() are dropped
+    // later writes and close() are dropped
     _cut = true;
     _request.server.endStream(_stream!, ok: false);
-    Completer<HttpResponse>? done = _done;
-    if (done == null) {
-      // nobody waits yet: a later `done` or close() gets the error, and
-      // an unread one is not an uncaught error
-      done = _done = Completer<HttpResponse>();
-      done.future.ignore();
-    }
-    addError(const HttpException('The response deadline passed'));
+    _fail(const HttpException('The response deadline passed'));
     markGone();
+  }
+
+  /// Completes [done] with [error]. Nobody waits yet: a later `done` or
+  /// close() gets it, and an unread one is not an uncaught error.
+  void _fail(Object error) {
+    if (_done == null) (_done = Completer<HttpResponse>()).future.ignore();
+    addError(error);
   }
 
   /// the deadline cut the answer: [end] sends nothing more
@@ -392,7 +395,11 @@ class NativeResponse implements HttpResponse {
 
   @override
   void add(List<int> data) {
-    if (_closed) throw StateError('StreamSink is closed');
+    if (_closed) {
+      // the deadline cut the answer: dropped, like for a gone client
+      if (_cut) return;
+      throw StateError('StreamSink is closed');
+    }
     // the client is gone: drop it, like the bytes of a closed socket
     if (data.isEmpty || _gone) return;
     checkBytes(data);
@@ -604,7 +611,10 @@ class NativeResponse implements HttpResponse {
     int length, [
     NativeFile? opened,
   ]) {
-    if (_closed) throw StateError('StreamSink is closed');
+    if (_closed) {
+      if (_cut) return Future<void>.value();
+      throw StateError('StreamSink is closed');
+    }
     if (headers.sent || _size > 0 || _source != null) {
       throw StateError('addFile: the response has a body already');
     }
@@ -711,8 +721,7 @@ class NativeResponse implements HttpResponse {
           'Content size below specified contentLength. '
           '${_length - _left} bytes written but expected $_length.',
         );
-        _done ??= Completer<HttpResponse>();
-        addError(error);
+        _fail(error);
         return;
       } else {
         _request.server.endStream(
