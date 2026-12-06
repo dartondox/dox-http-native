@@ -435,6 +435,10 @@ fn chunked_size_line_needs_a_hex_digit() {
         "\r\nabc\r\n0\r\n\r\n",
         ";x\r\nabc\r\n0\r\n\r\n",
         " 3\r\nabc\r\n0\r\n\r\n",
+        // whitespace after the size is allowed only before an extension
+        "3 \r\nabc\r\n0\r\n\r\n",
+        "3\t\r\nabc\r\n0\r\n\r\n",
+        "3\r\nabc\r\n0 \r\n\r\n",
         // a control byte in an extension (a lone LF ends the line for some proxies)
         "3;a\nb\r\nabc\r\n0\r\n\r\n",
         "3;a\x00\r\nabc\r\n0\r\n\r\n",
@@ -448,6 +452,18 @@ fn chunked_size_line_needs_a_hex_digit() {
         );
         let r = send(port, req.as_bytes());
         assert!(r.starts_with("HTTP/1.1 400"), "{body:?} gave {r:?}");
+    }
+}
+
+#[test]
+fn chunked_size_line_with_space_before_an_extension() {
+    let (port, _) = serve(limits());
+    for body in ["3 ;x\r\nabc\r\n0\r\n\r\n", "3\t;x=1\r\nabc\r\n0 ;y\r\n\r\n"] {
+        let req = format!(
+            "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{body}"
+        );
+        let r = send(port, req.as_bytes());
+        assert!(!r.starts_with("HTTP/1.1 400"), "{body:?} gave {r:?}");
     }
 }
 

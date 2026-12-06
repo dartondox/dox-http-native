@@ -188,6 +188,20 @@ fn bad_line_bytes(s: &[u8]) -> bool {
     })
 }
 
+/// True when a chunk size line has spaces or tabs after the size and no
+/// extension after them (`3 \r\n`). RFC 9112 allows that whitespace only
+/// before a `;`. httparse takes it, other servers and proxies refuse it: a
+/// difference in where the body ends is request smuggling (as Netty's
+/// post-digit whitespace CVE).
+fn space_without_ext(line: &[u8]) -> bool {
+    let size = line.iter().take_while(|c| c.is_ascii_hexdigit()).count();
+    let rest = &line[size..];
+    if !rest.first().is_some_and(|&c| c == b' ' || c == b'\t') {
+        return false;
+    }
+    rest.iter().find(|&&c| c != b' ' && c != b'\t') != Some(&b';')
+}
+
 /// One request that waits for its answer, in the order of the connection.
 #[derive(Default)]
 struct Slot {
@@ -779,7 +793,8 @@ impl BodyRead {
                     // `\n`. A proxy that ends the line there sees another
                     // body end (request smuggling, as CVE-2025-55315).
                     Ok(httparse::Status::Complete((used, _)))
-                        if bad_line_bytes(&avail[..used - 2]) =>
+                        if bad_line_bytes(&avail[..used - 2])
+                            || space_without_ext(&avail[..used - 2]) =>
                     {
                         return Feed::Fail(400);
                     }
