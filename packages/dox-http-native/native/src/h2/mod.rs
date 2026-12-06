@@ -85,7 +85,7 @@ const MAX_FRAME_LIMIT: u32 = (1 << 24) - 1;
 /// The answers may come from a cheap route and the resets from a costly
 /// one. The bucket can not see that, but the handler of a reset request
 /// still runs to its end in Dart. So those handlers count against
-/// `max_streams` until Dart answers them (`zombies`, as grpc-go does). The
+/// `max_streams` until Dart answers them (`zombies`). The
 /// bucket still guards cheap frame floods and the HPACK decode cost.
 const RESET_BURST_MIN: u32 = 1000;
 /// Tokens that come back each second (the sustained rate of resets). The
@@ -107,7 +107,7 @@ const RESET_REFUND: f64 = 0.5;
 /// (about 8 a second with 250). There is no GOAWAY on expiry: a slow
 /// handler may be a real one. When a connection closes, its zombies are
 /// forgotten while the Dart handlers go on, so a client that connects
-/// again gets a fresh `max_streams`. grpc-go has the same limit.
+/// again gets a fresh `max_streams`.
 const ZOMBIE_WAIT: Duration = Duration::from_secs(30);
 /// What a refused HEADERS costs when only the zombies fill `max_streams`
 /// (the live streams alone do not). A client can not see our zombies, so
@@ -139,8 +139,8 @@ const MAX_BLOCK: usize = 4 * MAX_HEAD;
 const MAX_SETTINGS: u32 = 100;
 /// SETTINGS whose ACK is not written yet: the client does not read.
 const MAX_UNACKED_SETTINGS: u32 = 10;
-/// PINGs per second. DATA we send starts the count again: grpc-go sends
-/// a PING (for its window estimate) each time DATA comes to it.
+/// PINGs per second. DATA we send starts the count again: a gRPC client
+/// sends a PING (for its window estimate) each time DATA comes to it.
 const MAX_PINGS: u32 = 100;
 /// PING ACKs not written yet (17 bytes each): the client does not read.
 const MAX_UNACKED_PINGS: u32 = 100;
@@ -343,8 +343,7 @@ pub(crate) struct H2 {
     /// stream only moves here from `streams`, and a new stream is refused
     /// while both together are full. When the connection dies they are
     /// forgotten while the Dart handlers go on, so a client that connects
-    /// again gets a fresh `max_streams`. This is the same limit as in
-    /// grpc-go. It is not bounded by `maxConnections`.
+    /// again gets a fresh `max_streams`. It is not bounded by `maxConnections`.
     zombies: HashMap<u32, (Instant, Option<u64>)>,
     /// the last request (record head and body), until it fits in Dart's
     /// buffer

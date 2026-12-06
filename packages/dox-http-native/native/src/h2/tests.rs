@@ -3593,7 +3593,7 @@ mod conn {
         );
     }
 
-    /// grpc-go sends a PING each time DATA comes to it (its window
+    /// A gRPC client sends a PING each time DATA comes to it (its window
     /// estimate). DATA we send starts the PING count again, so a big
     /// download with many PINGs is not cut.
     #[test]

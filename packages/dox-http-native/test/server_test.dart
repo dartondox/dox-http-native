@@ -1031,7 +1031,7 @@ void main() {
         port,
         'GET / HTTP/1.1\r\nConnection: close\r\n\r\n',
       );
-      // accepted, like dart:io and hyper. RFC 9112 asks for 400.
+      // accepted, as most servers do. RFC 9112 asks for 400.
       expect(out, startsWith('HTTP/1.1 200'));
     });
 

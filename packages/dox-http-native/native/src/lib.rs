@@ -4,7 +4,7 @@
 //! stays in Dart. One Dart isolate starts one server.
 //!
 //! One thread per isolate: the socket work runs on the thread of the Dart
-//! isolate itself, like Bun. Dart calls `dox_run` (a non-leaf FFI call) in
+//! isolate itself. Dart calls `dox_run` (a non-leaf FFI call) in
 //! a loop. One call writes the answers Dart gives, then accepts, reads and
 //! parses new requests into a buffer of Dart. There is no hand off between
 //! a Rust thread and the Dart thread under load. A small helper thread
