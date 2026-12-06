@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Security: a chunk size line with spaces or tabs after the size and no extension (`3 \r\n`) now gets 400. RFC 9112 allows that whitespace only before a `;` extension. Before, the server read it as the size, but other servers and proxies refuse it. A proxy and the server that do not agree on where a body ends can let an attacker hide a second request (request smuggling, as Netty's post-digit whitespace CVE). `3 ;ext` stays valid.
 - Fixed: `headers.set` and `headers.add` accept a list for `content-length`, as dart:io does. Thus shelf runs on `NativeHttpServer` with `shelf_io.serveRequests`. Before, shelf got a `FormatException` on each response.
 - Fixed: the server now acts like dart:io in more cases, so shelf's adapter tests pass. Repeated values of a header go on one line, joined with ", ". `set-cookie` and the names given to `noFolding` are not joined. The app's `date` header replaces the server date. `transfer-encoding: chunked` turns on chunked coding. `bufferOutput = false` sends each part at once. `statusCode` must be 100 to 999 and not 101. A 1xx answer closes the connection.
 
