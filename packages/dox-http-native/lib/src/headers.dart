@@ -102,6 +102,7 @@ class NativeHeaders implements HttpHeaders {
       _http10 = false,
       _map = defaults._entries,
       _noFold = defaults._noFold,
+      _case = defaults._case,
       _shared = true;
 
   /// An empty, mutable set (the server defaults).
@@ -291,11 +292,11 @@ class NativeHeaders implements HttpHeaders {
     if (_single(lower)) {
       return set(name, value, preserveHeaderCase: preserveHeaderCase);
     }
-    name = _named(lower, name, preserveHeaderCase);
-    if (_special(name, value, true)) return;
+    if (_special(lower, value, true)) return;
     // check all values first: a bad one changes nothing
     List<String> values = _values(value);
-    (_own()[name] ??= <String>[]).addAll(values);
+    (_own()[lower] ??= <String>[]).addAll(values);
+    _keepCase(lower, name, preserveHeaderCase);
   }
 
   /// headers with one value, like dart:io: add replaces the value
@@ -311,13 +312,19 @@ class NativeHeaders implements HttpHeaders {
     return false;
   }
 
-  /// The lower case [name]. With [preserve] (HTTP/1.1 response headers)
-  /// the case of [original] is kept for the wire and [toString].
-  String _named(String name, String original, bool preserve) {
-    if (preserve && _mutable && name != original) {
-      (_case ??= <String, String>{})[name] = original;
+  /// Like dart:io: with [preserve] the case of [original] is kept for the
+  /// wire (HTTP/1.1) and [toString], without it the case is dropped.
+  void _keepCase(String name, String original, bool preserve) {
+    if (!_mutable || sent) return;
+    Map<String, String>? map = _case;
+    if (preserve && name != original) {
+      // a new map: the one of the server defaults is shared
+      if (map?[name] != original) {
+        _case = <String, String>{...?map, name: original};
+      }
+    } else if (map != null && map.containsKey(name)) {
+      _case = <String, String>{...map}..remove(name);
     }
-    return name;
   }
 
   /// the case of the names that were set with `preserveHeaderCase`: the
@@ -362,11 +369,12 @@ class NativeHeaders implements HttpHeaders {
 
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {
-    name = _named(_checkName(name.toLowerCase()), name, preserveHeaderCase);
-    if (_special(name, value)) return;
+    String lower = _checkName(name.toLowerCase());
+    if (_special(lower, value)) return;
     // check first, so a bad value keeps the old one
     List<String> values = _values(value);
-    _own()[name] = values;
+    _own()[lower] = values;
+    _keepCase(lower, name, preserveHeaderCase);
   }
 
   /// content-length is kept as a number, like dart:io.
@@ -451,12 +459,14 @@ class NativeHeaders implements HttpHeaders {
       return;
     }
     _own().remove(name);
+    _keepCase(name, name, false);
   }
 
   @override
   void clear() {
     if (_locked()) return;
     _own().clear();
+    _case = null;
     _contentLength = -1;
     _chunked = false;
   }

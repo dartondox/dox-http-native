@@ -62,4 +62,27 @@ void main() {
     expect(statusOf(text), 200);
     expect(text, endsWith('Some data'));
   });
+
+  test('a write after the deadline is dropped; done has the error', () async {
+    Completer<Object?> result = Completer<Object?>();
+    NativeHttpServer server = await serve((HttpRequest request) async {
+      HttpResponse res = request.response;
+      res.deadline = const Duration(milliseconds: 50);
+      res.write('early');
+      await res.flush();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      try {
+        res.write('late');
+        await res.close();
+        result.complete(null);
+      } catch (e) {
+        result.complete(e);
+      }
+    });
+    await raw(server.port, 'GET / HTTP/1.1\r\nHost: a\r\n\r\n');
+    expect(
+      await result.future.timeout(const Duration(seconds: 5)),
+      isA<HttpException>(),
+    );
+  });
 }

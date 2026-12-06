@@ -405,4 +405,26 @@ void main() {
     expect(str, contains(': b'));
     expect(str, contains(': c'));
   });
+
+  test('header case: dropped by a plain set, removeAll and clear', () {
+    NativeHeaders headers = fresh();
+    headers.set('X-Foo', '1', preserveHeaderCase: true);
+    expect(headers.toString(), contains('X-Foo: 1'));
+    headers.set('x-foo', '2');
+    expect(headers.toString(), contains('x-foo: 2'));
+    headers.add('X-Foo', '3', preserveHeaderCase: true);
+    headers.removeAll('x-foo');
+    headers.add('x-foo', '4');
+    expect(headers.toString(), contains('x-foo: 4'));
+  });
+
+  test('header case: the case of the defaults stays after a change', () {
+    NativeHeaders defaults = NativeHeaders.empty()
+      ..set('X-Frame-Options', 'DENY', preserveHeaderCase: true);
+    NativeHeaders headers = NativeHeaders.response(defaults)..set('a', 'b');
+    expect(headers.toString(), contains('X-Frame-Options: DENY'));
+    headers.set('Other', 'c', preserveHeaderCase: true);
+    // the defaults keep their own map
+    expect(defaults.toString(), isNot(contains('Other')));
+  });
 }

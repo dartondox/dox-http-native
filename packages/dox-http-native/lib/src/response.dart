@@ -108,6 +108,8 @@ class NativeResponse implements HttpResponse {
 
   /// Like dart:io: an answer that is not done when it passes is cut (the
   /// client sees an error) and [done] completes with an [HttpException].
+  /// Later writes are dropped. An answer with no body (HEAD, 204, 304)
+  /// has a whole head once it is sent, so that client sees no error.
   @override
   Duration? get deadline => _deadline;
 
@@ -135,14 +137,27 @@ class NativeResponse implements HttpResponse {
         statusCode = HttpStatus.internalServerError;
         headers.contentLength = -1;
         end();
+        // a running addStream stops, later writes are dropped
+        markGone();
         return;
       }
     }
-    _closed = true;
+    // not closed: like a gone client, later writes and close() are dropped
+    _cut = true;
     _request.server.endStream(_stream!, ok: false);
+    Completer<HttpResponse>? done = _done;
+    if (done == null) {
+      // nobody waits yet: a later `done` or close() gets the error, and
+      // an unread one is not an uncaught error
+      done = _done = Completer<HttpResponse>();
+      done.future.ignore();
+    }
     addError(const HttpException('The response deadline passed'));
     markGone();
   }
+
+  /// the deadline cut the answer: [end] sends nothing more
+  bool _cut = false;
 
   List<Cookie>? _cookies;
 
@@ -655,6 +670,11 @@ class NativeResponse implements HttpResponse {
   /// (fewer bytes than the content length) still goes to [done].
   void end() {
     if (!_closed) {
+      _deadlineTimer?.cancel();
+      if (_cut) {
+        _closed = true;
+        return;
+      }
       int? stream = _stream;
       // checked before the response is marked closed
       if (stream == null) _checkCookies();
