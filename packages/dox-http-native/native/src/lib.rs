@@ -335,7 +335,10 @@ fn bind_new(key: Key) -> std::io::Result<StdListener> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     socket.set_reuse_port(true)?;
     socket.bind(&addr.into())?;
-    socket.listen(1024)?;
+    // the queue of new clients not accepted yet; the system cuts it to its
+    // own limit (`net.core.somaxconn` on Linux). Too small drops new clients
+    // in a burst, and they wait seconds for their TCP retry.
+    socket.listen(2048)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
