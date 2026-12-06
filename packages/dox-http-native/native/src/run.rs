@@ -2113,7 +2113,10 @@ impl Conn {
                 // bytes after a request that waits for its answer: they
                 // may be for a socket it detaches (eg. a TLS hello through
                 // a tunnel). The 400 waits until that answer is out.
+                // `upgrading` stops the parse (see `can_parse`) until the
+                // slots are gone, so the connection does not spin on it
                 Step::Fail(_) if !self.slots.is_empty() => {
+                    self.upgrading = true;
                     self.paused = true;
                     break;
                 }
@@ -3141,6 +3144,8 @@ impl Core {
                     Out::Close(..) if ws.raw => {
                         ws.queue.clear();
                         ws.bytes = 0;
+                        // the lingering close reads (and drops) again
+                        ws.held = false;
                         *shut = true;
                     }
                     Out::Binary(b) | Out::Text(b) if ws.raw => {
@@ -3337,6 +3342,13 @@ impl Core {
                 return;
             }
             let _ = c.sock.shutdown(Shutdown::Write);
+            // a detached socket: closed for Dart now, the linger is ours
+            if let Some(ws) = c.ws.as_mut()
+                && !ws.told
+            {
+                ws.told = true;
+                self.msgs.ws(ws.id, WS_CLOSED, 1000, b"");
+            }
             c.linger = Some((now, 0));
             c.paused = false;
             linger = true;
@@ -3778,8 +3790,11 @@ impl Core {
                 // HTTP/1.0 request does not close it (a shutdown does, see
                 // `after`)
                 s.close = false;
-                way.close = false;
                 c.closing = false;
+                // the head says neither `close` nor `keep-alive` (see
+                // `render_head`): the connection is no HTTP any more
+                way.close = true;
+                way.said = true;
                 // status 0: no head (`writeHeaders: false`). Else the head
                 // with the app's lines and no framing.
                 let mut out = Vec::new();
@@ -4310,7 +4325,9 @@ impl Core {
             if c.body.is_none() && (c.closing || !c.can_parse()) {
                 c.queued = false;
                 self.ready.pop_front();
-                if !c.closing {
+                // a closing request that waits for its answer may still
+                // detach: its bytes are kept, not dropped
+                if !c.closing || !c.slots.is_empty() {
                     c.paused = true; // read on once answers went out
                     continue;
                 }

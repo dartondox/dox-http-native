@@ -410,6 +410,73 @@ void main() {
       c.destroy();
     },
   );
+
+  test(
+    'junk after the head, slow handler: the bytes still reach the socket',
+    () async {
+      handler = (HttpRequest req) async {
+        // a slow handler (eg. a tunnel that connects first)
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        Socket s = await req.response.detachSocket(writeHeaders: false);
+        s.listen((Uint8List b) {
+          s.add(b);
+          if (b.contains(46)) s.close();
+        });
+      };
+      var (Socket c, Future<String> all) = await open('${head}X.');
+      expect(await all.timeout(limit), 'X.');
+      c.destroy();
+    },
+  );
+
+  test('Connection: close, bytes in a later segment: none are lost', () async {
+    handler = (HttpRequest req) async {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      Socket s = await req.response.detachSocket(writeHeaders: false);
+      s.listen((Uint8List b) {
+        s.add(b);
+        if (b.contains(46)) s.close();
+      });
+    };
+    var (Socket c, Future<String> all) = await open(
+      'GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n',
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    c.write('later.');
+    expect(await all.timeout(limit), 'later.');
+    c.destroy();
+  });
+
+  test('HTTP/1.0 head of a detach: no connection line', () async {
+    handler = (HttpRequest req) async {
+      Socket s = await req.response.detachSocket();
+      await s.close();
+    };
+    var (Socket c, Future<String> all) = await open('GET / HTTP/1.0\r\n\r\n');
+    String out = (await all.timeout(limit)).toLowerCase();
+    expect(out, startsWith('http/1.0 200'));
+    expect(out, isNot(contains('connection:')));
+    c.destroy();
+  });
+
+  test('close completes once sent, not after the linger', () async {
+    Completer<Duration> took = Completer<Duration>();
+    handler = (HttpRequest req) async {
+      Socket s = await req.response.detachSocket(writeHeaders: false);
+      s.write('bye');
+      Stopwatch w = Stopwatch()..start();
+      await s.close();
+      took.complete(w.elapsed);
+    };
+    // the client keeps its side open
+    var (Socket c, Future<String> all) = await open(head);
+    expect(
+      await took.future.timeout(limit),
+      lessThan(const Duration(milliseconds: 500)),
+    );
+    expect(await all.timeout(limit), 'bye');
+    c.destroy();
+  });
 }
 
 /// the Sec-WebSocket-Accept of [key] (RFC 6455 4.2.2)
