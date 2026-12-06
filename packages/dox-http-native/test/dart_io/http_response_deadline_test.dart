@@ -53,6 +53,6 @@ void main() {
   test(
     'deadline and detachSocket',
     () {},
-    skip: 'dox_http_native: detachSocket is not supported',
+    skip: 'dox_http_native: HttpResponse.deadline is stored but not enforced',
   );
 }

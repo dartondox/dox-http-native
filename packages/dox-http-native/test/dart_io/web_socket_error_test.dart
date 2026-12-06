@@ -15,7 +15,7 @@ void main() {
   test(
     'server destroys a detached upgraded socket',
     () {},
-    skip: 'dox_http_native: detachSocket is not supported',
+    skip: 'dox_http_native: covered in test/detach_test.dart',
   );
 
   // The same idea without detachSocket: the server drops the connections
