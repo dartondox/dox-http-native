@@ -141,11 +141,17 @@
 //! id), the end of the client (a half close) as one [RAW_END] record, and
 //! one WS_CLOSED when the connection is gone. They do not count for
 //! [WS_UNACKED]: Dart sends kind 13 (id: the raw id, status 1: stop
-//! reading, 0: read on) for its own hold. Dart writes with kind 3 (the
-//! bytes go out as they are) and closes with kind 4 (once all is sent).
-//! A detach while requests that came after it were parsed already, or
-//! while its body still comes, closes the connection: those bytes can not
-//! go to Dart. A graceful shutdown closes it once its bytes are sent.
+//! reading, 0: read on, 2: close now and drop what waits) for its own
+//! hold. Dart writes with kind 3 (the bytes go out as they are; a
+//! [STREAM_SENT] record with the raw id tells when they reached the
+//! socket, for Dart's write window) and closes with kind 4 (once all is
+//! sent, then a lingering close like HTTP). A `connection: close` or
+//! HTTP/1.0 request does not close a detached socket. Bytes after a
+//! request head that are no HTTP wait (no 400) until its answer: they may
+//! be the socket's. A detach while requests that came after it were
+//! parsed already, while its body still comes, or during a shutdown,
+//! closes the connection: those bytes can not go to Dart. A graceful
+//! shutdown closes a detached socket once its bytes are sent.
 //!
 //! Limits, so a slow side can not make memory grow forever:
 //! - Dart to client: each socket has a queue of messages that Rust did not

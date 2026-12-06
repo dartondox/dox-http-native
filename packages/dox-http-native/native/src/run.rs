@@ -2110,6 +2110,13 @@ impl Conn {
             );
             match step {
                 Step::More => break,
+                // bytes after a request that waits for its answer: they
+                // may be for a socket it detaches (eg. a TLS hello through
+                // a tunnel). The 400 waits until that answer is out.
+                Step::Fail(_) if !self.slots.is_empty() => {
+                    self.paused = true;
+                    break;
+                }
                 Step::Fail(status) => self.fail(status, date),
                 Step::NoRoom(size) => return Err(size),
                 Step::Done(used, mut slot) => {
@@ -3116,6 +3123,8 @@ impl Core {
                 wbuf,
                 wpos,
                 shut,
+                marks,
+                written,
                 ..
             } = c;
             let ws = ws.as_mut().unwrap();
@@ -3134,7 +3143,11 @@ impl Core {
                         ws.bytes = 0;
                         *shut = true;
                     }
-                    Out::Binary(b) | Out::Text(b) if ws.raw => wbuf.extend_from_slice(&b),
+                    Out::Binary(b) | Out::Text(b) if ws.raw => {
+                        wbuf.extend_from_slice(&b);
+                        let end = *written + (wbuf.len() - *wpos) as u64;
+                        marks.push_back((end, ws.id, b.len() as u64));
+                    }
                     Out::Close(code, reason) => {
                         ws.codec.close(wbuf, code, &reason);
                         ws.closing = Some(now);
@@ -3317,7 +3330,9 @@ impl Core {
                     return;
                 }
             }
-            if self.stopped || c.ws.is_some() {
+            // a detached socket lingers like HTTP: a kill with bytes of
+            // the client not read would send a reset, and cut what it reads
+            if self.stopped || c.ws.as_ref().is_some_and(|w| !w.raw) {
                 self.kill(idx);
                 return;
             }
@@ -3531,6 +3546,11 @@ impl Core {
         let Some(&idx) = self.wss.get(&id) else {
             return;
         };
+        // 2: close it now, drop what waits (`destroy` of Dart)
+        if status == 2 {
+            self.dead.push(idx);
+            return;
+        }
         let Some(ws) = self.conns.get_mut(idx).and_then(|c| c.ws.as_mut()) else {
             return;
         };
@@ -3663,7 +3683,8 @@ impl Core {
         // the last answer of a closing connection (eg. a shutdown) says so
         let last = c.last_answer(i);
         // a detach can not take bytes that were parsed after it
-        let after = kind & 0xff == 12 && (i + 1 < c.slots.len() || c.body.is_some());
+        let after =
+            kind & 0xff == 12 && (i + 1 < c.slots.len() || c.body.is_some() || self.draining);
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
@@ -3753,6 +3774,12 @@ impl Core {
                 }
                 s.upgrade = true;
                 s.key = None;
+                // the app owns the socket now: a `connection: close` or
+                // HTTP/1.0 request does not close it (a shutdown does, see
+                // `after`)
+                s.close = false;
+                way.close = false;
+                c.closing = false;
                 // status 0: no head (`writeHeaders: false`). Else the head
                 // with the app's lines and no framing.
                 let mut out = Vec::new();
@@ -4088,9 +4115,12 @@ impl Core {
             if ws.queue.is_empty() && body.len() <= ws.cap {
                 // the usual case: straight into the write buffer
                 if ws.raw {
-                    // a detached socket: the bytes as they are
+                    // a detached socket: the bytes as they are. Dart hears
+                    // when they are sent (STREAM_SENT), for its window.
                     self.wpool.lend(&mut c.wbuf);
                     c.wbuf.extend_from_slice(body);
+                    let end = c.written + c.pending() as u64;
+                    c.marks.push_back((end, id, body.len() as u64));
                     self.touch(idx);
                 } else if !ws.codec.done() {
                     self.wpool.lend(&mut c.wbuf);

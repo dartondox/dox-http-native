@@ -318,6 +318,98 @@ void main() {
     expect(sent, lessThan(24 << 20));
     c.destroy();
   });
+
+  test('bytes after the head that are no HTTP go to the socket', () async {
+    handler = (HttpRequest req) async {
+      Socket s = await req.response.detachSocket(writeHeaders: false);
+      s.listen((Uint8List b) {
+        s.add(b);
+        if (b.contains(46)) s.close();
+      });
+    };
+    // eg. a TLS hello through a tunnel, in the same write as the head
+    var (Socket c, Future<String> all) = await open(
+      '$head\x16\x03\x01\x00PING.',
+    );
+    expect(await all.timeout(limit), '\x16\x03\x01\x00PING.');
+    c.destroy();
+  });
+
+  test('junk after a normal answer still gets 400', () async {
+    handler = (HttpRequest req) async {
+      await req.response.close();
+    };
+    var (Socket c, Future<String> all) = await open('$head\x16\x03\x01\x00');
+    String out = await all.timeout(limit);
+    expect(out, startsWith('HTTP/1.1 200'));
+    expect(out, contains('HTTP/1.1 400'));
+    c.destroy();
+  });
+
+  test('Connection: close and HTTP/1.0 requests can detach', () async {
+    handler = (HttpRequest req) async {
+      Socket s = await req.response.detachSocket(writeHeaders: false);
+      s.write('raw');
+      await s.close();
+    };
+    for (String request in <String>[
+      'GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n',
+      'GET / HTTP/1.0\r\n\r\n',
+    ]) {
+      var (Socket c, Future<String> all) = await open(request);
+      expect(await all.timeout(limit), 'raw');
+      c.destroy();
+    }
+  });
+
+  test('close with client bytes unread: all bytes reach the client', () async {
+    const int size = 4 << 20;
+    handler = (HttpRequest req) async {
+      Socket s = await req.response.detachSocket(writeHeaders: false);
+      // reads nothing of what the client sends
+      s.add(Uint8List(size));
+      await s.close();
+    };
+    Socket c = await Socket.connect(InternetAddress.loopbackIPv4, server.port);
+    c.write(head);
+    c.add(Uint8List(256 * 1024));
+    int got = 0;
+    await c
+        .listen((Uint8List b) => got += b.length)
+        .asFuture<void>()
+        .timeout(limit);
+    expect(got, size);
+    c.destroy();
+  });
+
+  test(
+    'flush waits for a client that does not read; destroy drops it',
+    () async {
+      Completer<bool> waited = Completer<bool>();
+      Completer<void> closed = Completer<void>();
+      handler = (HttpRequest req) async {
+        Socket s = await req.response.detachSocket(writeHeaders: false);
+        s.add(Uint8List(16 << 20));
+        bool done = false;
+        unawaited(s.flush().then((_) => done = true));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        waited.complete(!done);
+        s.destroy();
+        await s.done;
+        closed.complete();
+      };
+      Socket c = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        server.port,
+      );
+      c.write(head);
+      await c.flush();
+      // the client reads nothing
+      expect(await waited.future.timeout(limit), isTrue);
+      await closed.future.timeout(limit);
+      c.destroy();
+    },
+  );
 }
 
 /// the Sec-WebSocket-Accept of [key] (RFC 6455 4.2.2)

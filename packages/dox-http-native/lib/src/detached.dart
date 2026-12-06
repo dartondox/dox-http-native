@@ -20,7 +20,11 @@ import 'package:dox_http_native/src/server.dart';
 /// - A graceful close of the server sends the bytes that wait, then
 ///   closes the socket (Rust stops with the server).
 /// - A `content-length` of the app is not in the head of `writeHeaders`.
-/// - [flush] waits for the write to Rust, not for the client.
+/// - [close] closes the whole connection once the bytes are sent; bytes
+///   the client sends after it are dropped.
+///
+/// [flush] and [addStream] wait while more than [window] bytes are not
+/// sent to the client yet.
 class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
   NativeDetachedSocket._(this._server, this._id, this._info) {
     _in
@@ -41,6 +45,12 @@ class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
 
   /// over this many bytes the app did not take, Rust stops reading
   static const int hold = 1024 * 1024;
+
+  /// most bytes not sent yet before [flush] waits
+  static const int window = 1024 * 1024;
+
+  /// Record kind from Rust: bytes reached the socket (u64 body)
+  static const int kindSent = 4;
 
   /// Takes the connection of [res]: see [NativeDetachedSocket].
   static Future<Socket> detach(
@@ -89,8 +99,24 @@ class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
 
   // ---- from the server ----
 
+  /// bytes written and not sent to the client yet
+  int _unsent = 0;
+  Completer<void>? _room;
+
+  void _wakeRoom() {
+    Completer<void>? room = _room;
+    if (room != null && (_gone || _unsent <= window)) {
+      _room = null;
+      room.complete();
+    }
+  }
+
   /// A record of Rust for this socket. [body] is only valid in the batch.
   void record(int kind, Uint8List body) {
+    if (kind == kindSent) {
+      _unsent -= ByteData.sublistView(body).getUint64(0, Endian.little);
+      return _wakeRoom();
+    }
     if (kind == kindEnd) return _end();
     if (kind == 3) return gone();
     if (_dropping || _ended || body.isEmpty) return;
@@ -107,6 +133,7 @@ class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
     _gone = true;
     _closed = true;
     _server.raws.remove(_id);
+    _wakeRoom();
     _end();
     if (!_done.isCompleted) _done.complete();
   }
@@ -175,9 +202,8 @@ class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
     if (_closed && !_gone) throw StateError('StreamSink is closed');
     if (data.isEmpty || _gone) return;
     checkBytes(data);
-    // ponytail: no write window, the bytes wait in Rust until the client
-    // reads them (like dart:io's socket buffer); add STREAM_SENT-style
-    // acks if an app writes far faster than its clients read
+    // like dart:io, add never waits: [flush] and [addStream] do
+    _unsent += data.length;
     _server.sendWebSocket(_id, _binary, 0, data);
   }
 
@@ -211,11 +237,15 @@ class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
     await for (List<int> part in stream) {
       if (_gone) return;
       add(part);
+      if (_unsent > window) await flush();
     }
   }
 
   @override
-  Future<void> flush() => Future<void>.value();
+  Future<void> flush() {
+    if (_gone || _unsent <= window) return Future<void>.value();
+    return (_room ??= Completer<void>()).future;
+  }
 
   /// Sends what waits, then closes the connection.
   @override
@@ -231,12 +261,11 @@ class NativeDetachedSocket extends Stream<Uint8List> implements Socket {
   Future<void> get done => _done.future;
 
   /// Closes now: the bytes that wait are dropped.
-  // ponytail: Rust has no "drop now" record for a socket: the close sends
-  // what waits first, add a kill record if that matters
   @override
   void destroy() {
     _dropping = true;
-    close();
+    _closed = true;
+    if (!_gone) _server.sendWebSocket(_id, kindHold, 2, const <int>[]);
   }
 
   // ---- Socket ----

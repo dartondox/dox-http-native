@@ -599,6 +599,12 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
             : Uint8List.sublistView(b, q, q + blen);
         p = q + blen;
         int kind = (flags >> 8) & 0xff;
+        if (kind != 0 && id & NativeDetachedSocket.idBit != 0) {
+          // bytes, the end, sent bytes or the close of a detached socket
+          // (not counted for the ack: it holds its own)
+          raws[id]?.record(kind, body);
+          continue;
+        }
         if (kind == 4) {
           // a streamed body: bytes sent to the client
           streams[id]?.streamed(d.getUint64(q, Endian.little));
@@ -628,12 +634,6 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
           // the end of a streamed request body: the port field is the
           // status (0: a clean end)
           bodies.remove(id)?.bodyEnd(remotePort);
-          continue;
-        }
-        if (kind != 0 && id & NativeDetachedSocket.idBit != 0) {
-          // bytes, the end or the close of a detached socket (not counted
-          // for the ack: it holds its own)
-          raws[id]?.record(kind, body);
           continue;
         }
         if (kind != 0) {
