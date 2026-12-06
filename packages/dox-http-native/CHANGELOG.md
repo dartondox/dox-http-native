@@ -1,4 +1,4 @@
-## Unreleased
+## 3.2.11
 
 - Changed: the queue of new clients that the server did not accept yet (the listen backlog) is now 2048 (before, 1024). With 32,000 clients that connect at the same time, the slowest 0.1% of requests took 2.03 s before and 544 ms now. The number of requests each second did not change. The system cuts the value to its own limit (`net.core.somaxconn` on Linux).
 - New: `HttpResponse.detachSocket()`. Your code gets the raw socket of an HTTP/1.1 connection, also on TLS. Rust stops parsing HTTP and sends the bytes as they are, both ways. Shelf `hijack` and `WebSocketTransformer.upgrade` of `dart:io` now work on `NativeHttpServer`. HTTP/2 throws an `UnsupportedError`. `flush()` and `addStream()` wait while more than 1 MiB is not sent to the client. Limits: a detach behind HTTP requests that the client pipelined after it, or while its body still comes, closes the connection. `close()` of the socket closes the whole connection once its bytes are sent. A graceful `close()` of the server sends the bytes that wait, then closes the socket. The ABI version is now 14.
