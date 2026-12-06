@@ -145,6 +145,9 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
   );
   final Completer<void> _done = Completer<void>();
   int _state = WebSocket.open;
+
+  /// the message stream has (or had) a listener, see [close]
+  bool _listened = false;
   int? _closeCode;
   String? _closeReason;
 
@@ -195,6 +198,7 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
     void Function()? onDone,
     bool? cancelOnError,
   }) {
+    _listened = true;
     return _messages.stream.listen(
       onData,
       onError: onError,
@@ -222,9 +226,17 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
   @override
   void addUtf8Text(List<int> bytes) => _send(kindText, bytes);
 
-  /// An error is not sent to the client, like `dart:io`.
+  /// Like `dart:io`: the error is not sent to the client, it ends the
+  /// socket and [done] completes with it.
   @override
-  void addError(Object error, [StackTrace? stackTrace]) {}
+  void addError(Object error, [StackTrace? stackTrace]) {
+    if (_done.isCompleted) return;
+    _done.completeError(error, stackTrace);
+    if (_state == WebSocket.open) {
+      _state = WebSocket.closing;
+      _server.sendWebSocket(_id, kindClose, 0, const <int>[]);
+    }
+  }
 
   @override
   Future<void> addStream(Stream<dynamic> stream) async {
@@ -247,6 +259,12 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
     if (_state == WebSocket.open) {
       _state = WebSocket.closing;
       _server.sendWebSocket(_id, kindClose, code ?? 0, text);
+    }
+    // like dart:io: with no listener the messages are drained, so a
+    // later listen throws a StateError
+    if (!_listened) {
+      _listened = true;
+      _messages.stream.drain<void>().ignore();
     }
     return done;
   }
@@ -285,7 +303,7 @@ class NativeWebSocket extends Stream<dynamic> implements WebSocket {
     _server.sockets.remove(_id);
     // not awaited: with no listener the close future never completes
     unawaited(_messages.close());
-    _done.complete();
+    if (!_done.isCompleted) _done.complete();
   }
 
   /// Codes a server may not send, the same as `dart:io`.

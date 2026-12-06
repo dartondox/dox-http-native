@@ -3,9 +3,10 @@
 // BSD-style license that can be found in the LICENSE file.
 // Ported from dart-lang/sdk tests/standalone/io/https_server_test.dart.
 // ignore_for_file: unawaited_futures
-// dox_http_native has no TLS: a proxy ends it (see the README). The TLS tests
-// of the SDK are skipped. What stays: a client that sends bytes that are not
-// HTTP (a TLS handshake that goes to a plain port) must not hurt the server.
+// dox_http_native takes TLS as TlsOptions (PEM files), not a SecurityContext:
+// its TLS tests are in test/https_test.dart. What stays: a client that sends
+// bytes that are not HTTP (a TLS handshake to a plain port) must not hurt
+// the server.
 import 'dart:io';
 
 import 'package:dox_http_native/src/server.dart';
@@ -17,7 +18,9 @@ void main() {
   test(
     'bindSecure and listenOn with a SecurityContext',
     () {},
-    skip: 'dox_http_native: no TLS, a proxy ends it',
+    skip:
+        'dox_http_native: TLS takes TlsOptions, not a SecurityContext '
+        '(see test/https_test.dart)',
   );
 
   test('early client close with an invalid TLS handshake', () async {

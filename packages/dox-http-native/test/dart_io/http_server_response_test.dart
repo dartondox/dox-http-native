@@ -104,7 +104,6 @@ void main() {
           response.done.then((_) => finish());
         });
       }, bytes: bytes),
-      skip: 'dox_http_native: addStream completes with null, not the response',
     );
     test(
       'one file (no result used)',

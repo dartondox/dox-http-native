@@ -128,23 +128,18 @@ void main() {
     expect(await utf8.decodeStream(response), 'Page not found');
   });
 
-  test(
-    'reason phrase',
-    () async {
-      HttpClientRequest request = await client.get(
-        '127.0.0.1',
-        port,
-        '/reasonformoving',
-      );
-      request.followRedirects = false;
-      HttpClientResponse response = await request.close();
-      expect(response.statusCode, HttpStatus.movedPermanently);
-      expect(response.reasonPhrase, "Don't come looking here any more");
-      expect(await response.toList(), isEmpty);
-    },
-    // the server always sends the standard phrase of the status code
-    skip: 'dox_http_native: a custom reasonPhrase is not sent',
-  );
+  test('reason phrase', () async {
+    HttpClientRequest request = await client.get(
+      '127.0.0.1',
+      port,
+      '/reasonformoving',
+    );
+    request.followRedirects = false;
+    HttpClientResponse response = await request.close();
+    expect(response.statusCode, HttpStatus.movedPermanently);
+    expect(response.reasonPhrase, "Don't come looking here any more");
+    expect(await response.toList(), isEmpty);
+  });
 
   test('Host header', () async {
     String text = await raw(

@@ -91,7 +91,8 @@ class NativeResponse implements HttpResponse {
   @override
   set reasonPhrase(String phrase) {
     if (_headSent()) return;
-    _reasonPhrase = phrase;
+    // a line break would end the status line
+    _reasonPhrase = checkHeaderValue(phrase);
   }
 
   /// true when the head went out (a flush or a streamed body): a status
@@ -105,8 +106,43 @@ class NativeResponse implements HttpResponse {
   @override
   bool bufferOutput = true;
 
+  /// Like dart:io: an answer that is not done when it passes is cut (the
+  /// client sees an error) and [done] completes with an [HttpException].
   @override
-  Duration? deadline;
+  Duration? get deadline => _deadline;
+
+  @override
+  set deadline(Duration? d) {
+    _deadlineTimer?.cancel();
+    _deadlineTimer = null;
+    _deadline = d;
+    if (d != null && !_closed && !_gone) _deadlineTimer = Timer(d, _expired);
+  }
+
+  Duration? _deadline;
+  Timer? _deadlineTimer;
+
+  void _expired() {
+    _deadlineTimer = null;
+    if (_closed || _gone) return;
+    if (_stream == null) {
+      try {
+        _startStream();
+      } catch (_) {
+        // cookies or a body over the length: a 500 instead
+        _cookies?.clear();
+        takeBody();
+        statusCode = HttpStatus.internalServerError;
+        headers.contentLength = -1;
+        end();
+        return;
+      }
+    }
+    _closed = true;
+    _request.server.endStream(_stream!, ok: false);
+    addError(const HttpException('The response deadline passed'));
+    markGone();
+  }
 
   List<Cookie>? _cookies;
 
@@ -280,6 +316,7 @@ class NativeResponse implements HttpResponse {
 
   /// Completes [done], once.
   void _complete() {
+    _deadlineTimer?.cancel();
     // also when only [gone] put this response in `watched`
     _request.server.watched.remove(_request.id);
     Completer<HttpResponse>? done = _done;
@@ -304,11 +341,23 @@ class NativeResponse implements HttpResponse {
   @override
   set contentLength(int length) => headers.contentLength = length;
 
+  /// Starts as the one of the request, like dart:io (Rust closes after a
+  /// request with `Connection: close` either way).
   @override
-  bool get persistentConnection => headers.persistentConnection;
+  bool get persistentConnection =>
+      _persistent ??
+      (headers[HttpHeaders.connectionHeader] == null
+          ? _request.persistentConnection
+          : headers.persistentConnection);
+
+  bool? _persistent;
 
   @override
-  set persistentConnection(bool keep) => headers.persistentConnection = keep;
+  set persistentConnection(bool keep) {
+    headers.persistentConnection = keep;
+    // after the head is out the change is ignored (see headers.sent)
+    if (!headers.sent) _persistent = keep;
+  }
 
   @override
   HttpConnectionInfo? get connectionInfo => _request.connectionInfo;
@@ -385,8 +434,13 @@ class NativeResponse implements HttpResponse {
     done.completeError(error, stackTrace);
   }
 
+  /// Completes with this response, like dart:io. The future is a
+  /// `Future<Object?>`, so a `catchError` handler that returns nothing works.
   @override
-  Future<void> addStream(Stream<List<int>> stream) async {
+  Future<void> addStream(Stream<List<int>> stream) =>
+      _addStream(stream).then<Object?>(_self);
+
+  Future<void> _addStream(Stream<List<int>> stream) async {
     StreamIterator<List<int>> source = _source = StreamIterator<List<int>>(
       stream,
     );
@@ -570,19 +624,24 @@ class NativeResponse implements HttpResponse {
   /// there), so a fast writer that awaits it keeps memory small. After
   /// [close], when the client is gone, or while [addStream] runs it does
   /// nothing. A response that never calls flush is sent as before.
+  /// Completes with this response, like dart:io (see [addStream]).
   @override
   Future<void> flush() {
-    if (_closed || _gone || _source != null) return Future<void>.value();
+    if (_closed || _gone || _source != null) {
+      return Future<Object?>.value(this);
+    }
     if (_stream == null) {
       try {
         _startStream();
       } catch (e, s) {
-        return Future<void>.error(e, s);
+        return Future<Object?>.error(e, s);
       }
     }
-    if (_gone || _unsent <= window) return Future<void>.value();
-    return (_room ??= Completer<void>()).future;
+    if (_gone || _unsent <= window) return Future<Object?>.value(this);
+    return (_room ??= Completer<void>()).future.then<Object?>(_self);
   }
+
+  Object? _self(void _) => this;
 
   @override
   Future<HttpResponse> close() {

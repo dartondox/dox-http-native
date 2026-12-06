@@ -48,11 +48,18 @@ void main() {
               },
             ),
     ]).timeout(const Duration(seconds: 5));
-  }, skip: 'dox_http_native: HttpResponse.deadline is stored but not enforced');
+  });
 
-  test(
-    'deadline and detachSocket',
-    () {},
-    skip: 'dox_http_native: HttpResponse.deadline is stored but not enforced',
-  );
+  test('deadline and detachSocket: the socket outlives the deadline', () async {
+    NativeHttpServer server = await serve((HttpRequest request) async {
+      request.response.deadline = const Duration(milliseconds: 50);
+      Socket socket = await request.response.detachSocket();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      socket.write('Some data');
+      await socket.close();
+    });
+    String text = await raw(server.port, 'GET / HTTP/1.1\r\nHost: a\r\n\r\n');
+    expect(statusOf(text), 200);
+    expect(text, endsWith('Some data'));
+  });
 }

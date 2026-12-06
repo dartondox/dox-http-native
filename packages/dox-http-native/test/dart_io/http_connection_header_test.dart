@@ -56,9 +56,6 @@ void main() {
       );
       expect(s, endsWith('false'));
     },
-    skip:
-        'dox_http_native: response.persistentConnection is true until set; '
-        'Rust still closes after a request with Connection: close',
   );
 
   test(

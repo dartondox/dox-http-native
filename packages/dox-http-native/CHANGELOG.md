@@ -5,6 +5,14 @@
 - Security: a chunk size line with spaces or tabs after the size and no extension (`3 \r\n`) now gets 400. RFC 9112 allows that whitespace only before a `;` extension. Before, the server read it as the size, but other servers and proxies refuse it. A proxy and the server that do not agree on where a body ends can let an attacker hide a second request (request smuggling, as Netty's post-digit whitespace CVE). `3 ;ext` stays valid.
 - Fixed: `headers.set` and `headers.add` accept a list for `content-length`, as dart:io does. Thus shelf runs on `NativeHttpServer` with `shelf_io.serveRequests`. Before, shelf got a `FormatException` on each response.
 - Fixed: the server now acts like dart:io in more cases, so shelf's adapter tests pass. Repeated values of a header go on one line, joined with ", ". `set-cookie` and the names given to `noFolding` are not joined. The app's `date` header replaces the server date. `transfer-encoding: chunked` turns on chunked coding. `bufferOutput = false` sends each part at once. `statusCode` must be 100 to 999. A 1xx answer closes the connection.
+- Fixed: more `dart:io` behavior, found with the skipped `dart:io` tests. 22 of these tests now run.
+  - A custom `reasonPhrase` goes in the status line on HTTP/1.1. Before, the server always sent the standard phrase. A line break in the phrase throws a `FormatException`.
+  - `HttpResponse.deadline` now works. When the deadline passes before the answer is done, the server cuts the connection and `done` completes with an `HttpException`. A detached socket stays open.
+  - `request.contentLength` is `-1` when the request has no `Content-Length` and no body. Before, it was `0`.
+  - `flush()` and `addStream()` complete with the response.
+  - `response.persistentConnection` starts with the value of the request. Before, it was `true` until the app set it.
+  - Headers: `add` replaces the value of `date`, `expires`, `if-modified-since`, `host` and `content-type`. `port` is 80 when `host` has no port, and `port = 80` removes the port from `host`. An IPv6 `host` keeps its brackets. `transfer-encoding` reads back as `chunkedTransferEncoding`. `remove` and `removeAll` check the name and the value. `preserveHeaderCase: true` keeps the case of the name on HTTP/1.1. A `content-length` value that is not a number or a string throws an `HttpException`.
+  - WebSocket: `addError` closes the socket, and `done` completes with the error. When nothing listens, `close()` drains the messages, so a later `listen` throws a `StateError`.
 
 ## 3.2.10
 

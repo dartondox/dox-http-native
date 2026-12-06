@@ -167,7 +167,7 @@ void main() {
       s.cancel();
     }),
   );
-  test('listen after close throws', skip: 'dox_http_native: drain after close does not throw StateError (the socket is already closed)', () async {
+  test('listen after close throws', () async {
     Completer<void> done = Completer<void>();
     NativeHttpServer server = await serveWebSockets((WebSocket ws) {
       ws.close();
@@ -180,7 +180,7 @@ void main() {
     await done.future.timeout(limit);
   });
 
-  test('addError is handled locally', skip: 'dox_http_native: addError on a server WebSocket does not reach the zone (unsure, see report)', () async {
+  test('addError is handled locally', () async {
     bool remoteErrorReceived = false;
     Completer<Object> localError = Completer<Object>();
     await runZonedGuarded(

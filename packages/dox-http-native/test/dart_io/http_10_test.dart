@@ -35,21 +35,14 @@ void main() {
         'contentLength goes out with its real length, no error',
   );
 
-  test(
-    'request.contentLength is -1 without Content-Length',
-    () async {
-      NativeHttpServer server = await serve((HttpRequest request) {
-        request.response.write('${request.contentLength}');
-        request.response.close();
-      });
-      String s = await raw(server.port, 'GET / HTTP/1.0\r\n\r\n');
-      expect(s, endsWith('-1'));
-    },
-    // dox_http_native: contentLength is the body length (0), not -1
-    skip:
-        'dox_http_native: request.contentLength is 0, not -1, with no '
-        'Content-Length header',
-  );
+  test('request.contentLength is -1 without Content-Length', () async {
+    NativeHttpServer server = await serve((HttpRequest request) {
+      request.response.write('${request.contentLength}');
+      request.response.close();
+    });
+    String s = await raw(server.port, 'GET / HTTP/1.0\r\n\r\n');
+    expect(s, endsWith('-1'));
+  });
 
   // The server sets a content length but still must close the connection as
   // there is no keep alive.
