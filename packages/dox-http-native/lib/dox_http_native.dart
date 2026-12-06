@@ -4,6 +4,7 @@
 library;
 
 export 'src/aes_gcm.dart' show AesGcm;
+export 'src/detached.dart' show NativeDetachedSocket;
 export 'src/file.dart' show NativeFile;
 export 'src/headers.dart' show HeaderLines, NativeHeaders;
 export 'src/request.dart' show BodyTooLargeException, NativeRequest;

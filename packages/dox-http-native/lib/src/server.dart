@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:dox_http_native/src/bindings.dart';
+import 'package:dox_http_native/src/detached.dart';
 import 'package:dox_http_native/src/file.dart';
 import 'package:dox_http_native/src/headers.dart';
 import 'package:dox_http_native/src/request.dart';
@@ -315,7 +316,10 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   /// open WebSockets of this server, by ws id
   final Map<int, NativeWebSocket> sockets = <int, NativeWebSocket>{};
 
-  /// the id of the next WebSocket
+  /// detached sockets of this server, by id (see [NativeDetachedSocket])
+  final Map<int, NativeDetachedSocket> raws = <int, NativeDetachedSocket>{};
+
+  /// the id of the next WebSocket (and detached socket)
   int nextSocketId = 1;
 
   /// responses that send their body in parts, by stream id
@@ -454,6 +458,11 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
         _queueWs(ws, (WebSocketStatus.abnormalClosure, ''));
       }
       _scheduleWsDelivery();
+      for (NativeDetachedSocket raw in List<NativeDetachedSocket>.of(
+        raws.values,
+      )) {
+        raw.gone();
+      }
       // and no stream gets room to send any more
       for (NativeResponse res in List<NativeResponse>.of(streams.values)) {
         res.streamed(-1);
@@ -619,6 +628,12 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
           // the end of a streamed request body: the port field is the
           // status (0: a clean end)
           bodies.remove(id)?.bodyEnd(remotePort);
+          continue;
+        }
+        if (kind != 0 && id & NativeDetachedSocket.idBit != 0) {
+          // bytes, the end or the close of a detached socket (not counted
+          // for the ack: it holds its own)
+          raws[id]?.record(kind, body);
           continue;
         }
         if (kind != 0) {
@@ -919,7 +934,7 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
   int _startRecord(int id, int status, int kind) {
     // an answer to a request (whole, WebSocket accept or streamed)
     int k = kind & 0xff;
-    if (k == 0 || k == 1 || k == 6 || k == 11) _open--;
+    if (k == 0 || k == 1 || k == 6 || k == 11 || k == 12) _open--;
     if (k == 0) _answered = true;
     _ensure(20);
     int start = _len;
@@ -1165,6 +1180,20 @@ class NativeHttpServer extends Stream<HttpRequest> implements HttpServer {
     _outData.setUint32(start + 12, 0, Endian.little);
     _outData.setUint32(start + 16, 8, Endian.little);
     _queueFlush();
+  }
+
+  /// Queue the detach of request [id] as the detached socket [rawId].
+  /// With [head] Rust writes its status line and header lines first.
+  void sendDetach(int id, int rawId, NativeResponse? head) {
+    if (_handle == 0) return;
+    int start = _startRecord(
+      id,
+      head?.statusCode ?? 0,
+      NativeDetachedSocket.kindDetach,
+    );
+    if (head != null) _headerLines(head);
+    ByteData body = ByteData(8)..setUint64(0, rawId, Endian.little);
+    _endRecord(start, body.buffer.asUint8List());
   }
 
   /// Queue a WebSocket record for Rust: an accept of the request [id], or

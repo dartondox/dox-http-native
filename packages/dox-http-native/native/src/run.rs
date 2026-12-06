@@ -87,7 +87,7 @@ use crate::h2::{H2, PREFACE};
 use crate::tls::{self, Certs, Tls};
 use crate::{
     BODY_END, BODY_PART, CLOSE_WAIT, DRAIN_MAX, EXTERNAL_MIN, FILE_FAILED, FILE_SENT, Key,
-    MAX_HEAD, MAX_RESERVE, MIN_QUEUE, POST, REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT,
+    MAX_HEAD, MAX_RESERVE, MIN_QUEUE, POST, RAW_END, REQ_HEAD, REQUEST_GONE, RES_HEAD, SEND_WAIT,
     STREAM_GONE, STREAM_MIN, STREAM_SENT, WS_BINARY, WS_CLOSED, WS_TEXT, WS_UNACKED, Zippers, bind,
     peer_bytes, post, rd16, rd32, unbind,
 };
@@ -886,6 +886,11 @@ struct Ws {
     heard: Instant,
     /// a ping went out at this time and the client was quiet since
     pinged: Option<Instant>,
+    /// a detached socket (`detachSocket` of Dart): plain bytes both ways,
+    /// no frames, no codec
+    raw: bool,
+    /// raw: Dart has too many bytes the app did not take, no reads (DETACH_HOLD)
+    held: bool,
 }
 
 struct Conn {
@@ -1340,6 +1345,12 @@ impl Msgs {
         }
         self.push(id, kind, code, data);
     }
+
+    /// Bytes (or the end) of a detached socket for Dart. Not counted in
+    /// `ws_unacked`: each socket has its own hold (see DETACH_HOLD).
+    fn raw(&mut self, id: u64, kind: u32, data: &[u8]) {
+        self.push(id, kind, 0, data);
+    }
 }
 
 impl Drop for Msgs {
@@ -1444,7 +1455,18 @@ impl Ws {
             ping: None,
             heard: now,
             pinged: None,
+            raw: false,
+            held: false,
         }
+    }
+
+    /// A detached socket: see [Ws::raw].
+    fn raw(id: u64, now: Instant) -> Self {
+        let mut ws = Ws::new(id, 0, now);
+        ws.raw = true;
+        // Dart's writes wait in its own window, not in a capped queue
+        ws.cap = usize::MAX;
+        ws
     }
 
     /// Queues Dart's close with `code` (eg. 1001 on a shutdown).
@@ -2631,6 +2653,8 @@ struct Core {
     wss: HashMap<u64, usize, IdHash>,
     /// WebSockets that stopped reading until Dart acknowledges
     ws_paused: Vec<usize>,
+    /// the read buffer of detached sockets (one at a time)
+    raw_buf: Vec<u8>,
     /// a graceful shutdown runs
     draining: bool,
     /// Dart got the "all closed" byte
@@ -2700,6 +2724,7 @@ impl Core {
             streams: HashMap::default(),
             wss: HashMap::default(),
             ws_paused: Vec::new(),
+            raw_buf: Vec::new(),
             draining: false,
             done_sent: false,
             stopped: false,
@@ -2954,7 +2979,7 @@ impl Core {
                         continue;
                     };
                     c.hup |= ev.is_read_closed();
-                    let paused = c.paused || c.ws.as_ref().is_some_and(|w| w.paused);
+                    let paused = c.paused || c.ws.as_ref().is_some_and(|w| w.paused || w.held);
                     if readable && !paused {
                         self.queue(idx);
                     } else if c.paused && c.hup && c.ws.is_none() {
@@ -3056,7 +3081,18 @@ impl Core {
         if c.switch {
             c.switch = false;
             let ws = c.ws.as_mut().expect("accepted");
-            ws.codec = Codec::new(&c.rbuf[c.rpos..c.rlen], ws.max);
+            if ws.raw {
+                // the bytes after the head are the first of the socket
+                if c.rlen > c.rpos {
+                    self.msgs.raw(ws.id, WS_BINARY, &c.rbuf[c.rpos..c.rlen]);
+                }
+                // the client closed its side before the detach
+                if c.eof {
+                    self.msgs.raw(ws.id, RAW_END, b"");
+                }
+            } else {
+                ws.codec = Codec::new(&c.rbuf[c.rpos..c.rlen], ws.max);
+            }
             c.rpos = 0;
             c.rlen = 0;
             c.rbuf = Vec::new();
@@ -3075,7 +3111,13 @@ impl Core {
         let c = &mut self.conns[idx];
         let mut close_started = false;
         if c.live_ws() {
-            let Conn { ws, wbuf, wpos, .. } = c;
+            let Conn {
+                ws,
+                wbuf,
+                wpos,
+                shut,
+                ..
+            } = c;
             let ws = ws.as_mut().unwrap();
             while wbuf.len() - *wpos < WS_HOLD
                 && ws.closing.is_none()
@@ -3086,6 +3128,13 @@ impl Core {
                     continue; // the peer closed: nothing more goes out
                 }
                 match m {
+                    // a detached socket: the bytes that wait, then the close
+                    Out::Close(..) if ws.raw => {
+                        ws.queue.clear();
+                        ws.bytes = 0;
+                        *shut = true;
+                    }
+                    Out::Binary(b) | Out::Text(b) if ws.raw => wbuf.extend_from_slice(&b),
                     Out::Close(code, reason) => {
                         ws.codec.close(wbuf, code, &reason);
                         ws.closing = Some(now);
@@ -3319,6 +3368,9 @@ impl Core {
 
     /// Reads WebSocket frames: messages go to Dart.
     fn ws_read(&mut self, idx: usize) {
+        if self.conns[idx].ws.as_ref().is_some_and(|w| w.raw) {
+            return self.raw_read(idx);
+        }
         let c = &mut self.conns[idx];
         let Conn {
             ws,
@@ -3410,6 +3462,84 @@ impl Core {
         }
     }
 
+    /// Reads a detached socket: the bytes go to Dart as they are. The end
+    /// of the client (a half close) goes to Dart too, writes still go out.
+    fn raw_read(&mut self, idx: usize) {
+        let c = &mut self.conns[idx];
+        let Conn {
+            ws,
+            sock,
+            tls,
+            wbuf,
+            hup,
+            eof,
+            ..
+        } = c;
+        let ws = ws.as_mut().unwrap();
+        if *eof || ws.held {
+            return;
+        }
+        if let Some(t) = tls.as_mut() {
+            t.left = WS_READ; // see `Tls::left`
+        }
+        let mut io = WsIo {
+            sock,
+            tls,
+            out: wbuf,
+            left: WS_READ,
+            hup: *hup,
+            drained: false,
+        };
+        let mut buf = std::mem::take(&mut self.raw_buf);
+        buf.resize(64 * 1024, 0);
+        let mut again = false;
+        let mut failed = false;
+        loop {
+            match io.read(&mut buf) {
+                Ok(0) => {
+                    *eof = true;
+                    self.msgs.raw(ws.id, RAW_END, b"");
+                    break;
+                }
+                Ok(k) => self.msgs.raw(ws.id, WS_BINARY, &buf[..k]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    // the share of this turn is used up: more may wait
+                    again = io.left == 0
+                        || io.tls.as_mut().is_some_and(|t| std::mem::take(&mut t.more));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        self.raw_buf = buf;
+        if failed {
+            return self.kill(idx);
+        }
+        self.service(idx);
+        if again {
+            self.queue(idx);
+        }
+    }
+
+    /// Dart holds (status 1) or takes again (status 0) the bytes of the
+    /// detached socket `id`.
+    fn raw_hold(&mut self, id: u64, status: u16) {
+        let Some(&idx) = self.wss.get(&id) else {
+            return;
+        };
+        let Some(ws) = self.conns.get_mut(idx).and_then(|c| c.ws.as_mut()) else {
+            return;
+        };
+        ws.held = status != 0;
+        if !ws.held {
+            self.queue(idx);
+        }
+    }
+
     /// Writes the answers in `out` (response records).
     fn respond(&mut self, out: &[u8]) {
         let mut p = 0;
@@ -3428,7 +3558,8 @@ impl Core {
             let lines = &out[h_at..body_at];
             let body = &out[body_at..p];
             match kind & 0xff {
-                0 | 1 | 6 => self.answer(id, status, kind, lines, body),
+                0 | 1 | 6 | 12 => self.answer(id, status, kind, lines, body),
+                13 => self.raw_hold(id, status),
                 2..=4 => self.ws_send(id, kind, status, body),
                 5 => {
                     let was = self.msgs.ws_unacked;
@@ -3514,7 +3645,7 @@ impl Core {
                     level: (kind >> 12) as u8,
                 };
                 self.zip(job);
-            } else if kind & 0xff == 1 {
+            } else if matches!(kind & 0xff, 1 | 12) {
                 self.answer_gone(kind, body);
             }
             return;
@@ -3531,12 +3662,14 @@ impl Core {
         let c = &mut self.conns[idx];
         // the last answer of a closing connection (eg. a shutdown) says so
         let last = c.last_answer(i);
+        // a detach can not take bytes that were parsed after it
+        let after = kind & 0xff == 12 && (i + 1 < c.slots.len() || c.body.is_some());
         let s = &mut c.slots[i];
         s.answered = true;
         s.close |= last && s.key.is_none();
         // a 1xx is no final answer (101 comes only with kind 1): the client
         // still waits for one, so the connection closes after it
-        if kind & 0x200 != 0 || (status < 200 && kind & 0xff != 1) {
+        if kind & 0x200 != 0 || (status < 200 && !matches!(kind & 0xff, 1 | 12)) {
             s.close = true;
             c.closing = true;
         }
@@ -3601,6 +3734,35 @@ impl Core {
                 c.put(i, &out, 0);
                 c.ws = Some(Box::new(Ws::new(ws_id, max, self.now)));
                 self.wss.insert(ws_id, idx);
+            }
+            12 => {
+                s.done = true;
+                if body.len() < 8 {
+                    return;
+                }
+                let raw_id = u64::from_le_bytes(body[..8].try_into().unwrap());
+                // requests parsed after this one, or a body that still
+                // comes: their bytes are gone, the socket can not have
+                // them. Close the connection instead.
+                if after {
+                    s.close = true;
+                    c.closing = true;
+                    self.msgs.ws(raw_id, WS_CLOSED, 1006, b"");
+                    self.touch(idx);
+                    return;
+                }
+                s.upgrade = true;
+                s.key = None;
+                // status 0: no head (`writeHeaders: false`). Else the head
+                // with the app's lines and no framing.
+                let mut out = Vec::new();
+                if status != 0 {
+                    render_head(&mut out, status, lines, b"", date, way, Len::None);
+                }
+                c.put(i, &out, 0);
+                c.upgrading = true;
+                c.ws = Some(Box::new(Ws::raw(raw_id, self.now)));
+                self.wss.insert(raw_id, idx);
             }
             _ => {
                 if body.len() < 8 {
@@ -3795,7 +3957,7 @@ impl Core {
     /// (kind 1) or stream (kind 6) is over.
     fn answer_gone(&mut self, kind: u16, body: &[u8]) {
         match kind & 0xff {
-            1 if body.len() >= 8 => {
+            1 | 12 if body.len() >= 8 => {
                 let ws = u64::from_le_bytes(body[..8].try_into().unwrap());
                 self.msgs.ws(ws, WS_CLOSED, 1006, b"");
             }
@@ -3925,7 +4087,12 @@ impl Core {
             // over the cap: the queue closes it with 1008
             if ws.queue.is_empty() && body.len() <= ws.cap {
                 // the usual case: straight into the write buffer
-                if !ws.codec.done() {
+                if ws.raw {
+                    // a detached socket: the bytes as they are
+                    self.wpool.lend(&mut c.wbuf);
+                    c.wbuf.extend_from_slice(body);
+                    self.touch(idx);
+                } else if !ws.codec.done() {
                     self.wpool.lend(&mut c.wbuf);
                     let op = if kind & 0xff == 2 {
                         Data::Text
