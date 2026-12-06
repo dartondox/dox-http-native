@@ -191,8 +191,7 @@ fn bad_line_bytes(s: &[u8]) -> bool {
 /// True when a chunk size line has spaces or tabs after the size and no
 /// extension after them (`3 \r\n`). RFC 9112 allows that whitespace only
 /// before a `;`. httparse takes it, other servers and proxies refuse it: a
-/// difference in where the body ends is request smuggling (as Netty's
-/// post-digit whitespace CVE).
+/// difference in where the body ends is request smuggling.
 fn space_without_ext(line: &[u8]) -> bool {
     let size = line.iter().take_while(|c| c.is_ascii_hexdigit()).count();
     let rest = &line[size..];
