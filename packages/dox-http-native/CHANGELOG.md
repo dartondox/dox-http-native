@@ -1,3 +1,7 @@
+## Unreleased
+
+- Changed: `headers.value()` gives the first value of a header that came on two lines. Before, it threw an `HttpException`, like `dart:io`. Thus a client could cause a `500` in Dox, for example with two `Content-Type`, `Accept-Language` or `X-Forwarded-For` lines. `headers[name]` gives all values. dox_http_server has the same change.
+
 ## 3.2.11
 
 - Changed: the queue of new clients that the server did not accept yet (the listen backlog) is now 2048 (before, 1024). With 32,000 clients that connect at the same time, the slowest 0.1% of requests took 2.03 s before and 544 ms now. The number of requests each second did not change. The system cuts the value to its own limit (`net.core.somaxconn` on Linux).

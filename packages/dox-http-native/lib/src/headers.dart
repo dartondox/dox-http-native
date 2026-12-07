@@ -276,14 +276,14 @@ class NativeHeaders implements HttpHeaders {
     return _get(name);
   }
 
+  /// The first value of [name], or null. A header on two lines gives
+  /// its first value: a throw there would let a client turn any read
+  /// into a 500. All values:
+  /// `this[name]`.
   @override
   String? value(String name) {
     List<String>? values = this[name];
-    if (values == null) return null;
-    if (values.length > 1) {
-      throw HttpException('More than one value for header $name');
-    }
-    return values[0];
+    return values == null || values.isEmpty ? null : values[0];
   }
 
   @override
