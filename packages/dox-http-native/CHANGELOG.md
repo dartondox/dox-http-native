@@ -1,4 +1,4 @@
-## Unreleased
+## 3.2.12
 
 - Changed: `headers.value()` gives the first value of a header that came on two lines. Before, it threw an `HttpException`, like `dart:io`. Thus a client could cause a `500` in Dox, for example with two `Content-Type`, `Accept-Language` or `X-Forwarded-For` lines. `headers[name]` gives all values. dox_http_server has the same change.
 
