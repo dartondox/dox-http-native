@@ -277,8 +277,8 @@ class NativeHeaders implements HttpHeaders {
   }
 
   /// The first value of [name], or null. A header on two lines gives
-  /// its first value, like Go, hyper and Starlette. `dart:io` throws
-  /// there, so a client could turn any read into a 500. All values:
+  /// its first value: a throw there would let a client turn any read
+  /// into a 500. All values:
   /// `this[name]`.
   @override
   String? value(String name) {
