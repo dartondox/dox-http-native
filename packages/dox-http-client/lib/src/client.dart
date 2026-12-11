@@ -542,7 +542,23 @@ class _Lookup {
 ///
 /// It speaks HTTP/1.1, and HTTP/2 over `https://` when the server has it.
 /// It follows redirects and decodes a gzip or brotli answer body.
+/// a function that gets each request of [DoxHttpClient.send], see
+/// [DoxHttpClient.requestListener]. [status] is null when no answer came.
+typedef DoxHttpRequestListener = void Function(
+  String method,
+  Uri url,
+  int? status,
+  Duration elapsed,
+);
+
 class DoxHttpClient implements Finalizable {
+  /// Called after each request of [send] (and `get`, `post` and the
+  /// others) of every client ends, with the method, the url, the status
+  /// and the time, eg. for a debug tool. It runs in the zone of the
+  /// caller. An error in it is dropped. Null by default: then the cost is
+  /// one null check.
+  static DoxHttpRequestListener? requestListener;
+
   /// A request with no whole answer in [timeout] fails. `Duration.zero`
   /// is no timeout.
   ///
@@ -885,6 +901,67 @@ class DoxHttpClient implements Finalizable {
     bool? followRedirects,
     int? maxRedirects,
   }) {
+    DoxHttpRequestListener? listener = requestListener;
+    if (listener != null) {
+      return _told(
+        listener,
+        method,
+        url,
+        _send(
+          method,
+          url,
+          headers,
+          body,
+          bodyBytes,
+          timeout,
+          followRedirects,
+          maxRedirects,
+        ),
+      );
+    }
+    return _send(
+      method,
+      url,
+      headers,
+      body,
+      bodyBytes,
+      timeout,
+      followRedirects,
+      maxRedirects,
+    );
+  }
+
+  static Future<DoxHttpClientResponse> _told(
+    DoxHttpRequestListener listener,
+    String method,
+    Uri url,
+    Future<DoxHttpClientResponse> answer,
+  ) async {
+    Stopwatch watch = Stopwatch()..start();
+    int? status;
+    try {
+      DoxHttpClientResponse res = await answer;
+      status = res.statusCode;
+      return res;
+    } finally {
+      try {
+        listener(method, url, status, watch.elapsed);
+      } catch (_) {
+        // a listener never fails the request
+      }
+    }
+  }
+
+  Future<DoxHttpClientResponse> _send(
+    String method,
+    Uri url,
+    Map<String, String>? headers,
+    String? body,
+    Uint8List? bodyBytes,
+    Duration? timeout,
+    bool? followRedirects,
+    int? maxRedirects,
+  ) {
     int wait = (timeout ?? this.timeout).inMicroseconds;
     int deadline = wait > 0 ? _clock.elapsedMicroseconds + wait : 0;
     Future<DoxHttpClientResponse> first = _once(
