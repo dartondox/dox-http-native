@@ -1,6 +1,6 @@
 ## Unreleased
 
-- New: `DoxHttpClient.requestListener`, a function that gets the method, the url, the status and the time of each request of `send` (and of `get`, `post` and the others). Null by default: then the cost is one null check.
+- New: `DoxHttpClient.requestListener`, a function that gets the method, the url, the request headers, the answer (null when no answer came) and the time of each request of `send` (and of `get`, `post` and the others) and of `sendStreamed`. Null by default: then the cost is one null check.
 
 ## 0.0.6
 

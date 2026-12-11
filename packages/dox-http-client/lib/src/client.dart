@@ -524,6 +524,17 @@ class _Lookup {
   final int until;
 }
 
+/// a function that gets each request of [DoxHttpClient.send] and
+/// [DoxHttpClient.sendStreamed], see [DoxHttpClient.requestListener].
+/// [response] is null when no answer came.
+typedef DoxHttpRequestListener = void Function(
+  String method,
+  Uri url,
+  Map<String, String> headers,
+  DoxHttpClientResponseHead? response,
+  Duration elapsed,
+);
+
 /// A fast HTTP client. Rust owns the sockets and parses the answers,
 /// on the thread of the isolate.
 ///
@@ -542,21 +553,14 @@ class _Lookup {
 ///
 /// It speaks HTTP/1.1, and HTTP/2 over `https://` when the server has it.
 /// It follows redirects and decodes a gzip or brotli answer body.
-/// a function that gets each request of [DoxHttpClient.send], see
-/// [DoxHttpClient.requestListener]. [status] is null when no answer came.
-typedef DoxHttpRequestListener = void Function(
-  String method,
-  Uri url,
-  int? status,
-  Duration elapsed,
-);
-
 class DoxHttpClient implements Finalizable {
   /// Called after each request of [send] (and `get`, `post` and the
-  /// others) of every client ends, with the method, the url, the status
-  /// and the time, eg. for a debug tool. It runs in the zone of the
-  /// caller. An error in it is dropped. Null by default: then the cost is
-  /// one null check.
+  /// others) and of [sendStreamed] of every client, with the method, the
+  /// url, the request headers, the answer and the time, eg. for a debug
+  /// tool. The answer is null when no answer came. For [sendStreamed] it
+  /// is called when the head of the answer is there. It runs in the zone
+  /// of the caller. An error in it is dropped. Null by default: then the
+  /// cost is one null check.
   static DoxHttpRequestListener? requestListener;
 
   /// A request with no whole answer in [timeout] fails. `Duration.zero`
@@ -907,6 +911,7 @@ class DoxHttpClient implements Finalizable {
         listener,
         method,
         url,
+        headers,
         _send(
           method,
           url,
@@ -931,21 +936,26 @@ class DoxHttpClient implements Finalizable {
     );
   }
 
-  static Future<DoxHttpClientResponse> _told(
+  static Future<R> _told<R extends DoxHttpClientResponseHead>(
     DoxHttpRequestListener listener,
     String method,
     Uri url,
-    Future<DoxHttpClientResponse> answer,
+    Map<String, String>? headers,
+    Future<R> answer,
   ) async {
     Stopwatch watch = Stopwatch()..start();
-    int? status;
+    R? res;
     try {
-      DoxHttpClientResponse res = await answer;
-      status = res.statusCode;
-      return res;
+      return res = await answer;
     } finally {
       try {
-        listener(method, url, status, watch.elapsed);
+        listener(
+          method,
+          url,
+          headers ?? const <String, String>{},
+          res,
+          watch.elapsed,
+        );
       } catch (_) {
         // a listener never fails the request
       }
@@ -1042,6 +1052,50 @@ class DoxHttpClient implements Finalizable {
     if (contentLength != null && contentLength < 0) {
       throw ArgumentError.value(contentLength, 'contentLength');
     }
+    DoxHttpRequestListener? listener = requestListener;
+    if (listener != null) {
+      return _told(
+        listener,
+        method,
+        url,
+        headers,
+        _sendStreamed(
+          method,
+          url,
+          headers,
+          body,
+          contentLength,
+          timeout,
+          followRedirects,
+          maxRedirects,
+          abort,
+        ),
+      );
+    }
+    return _sendStreamed(
+      method,
+      url,
+      headers,
+      body,
+      contentLength,
+      timeout,
+      followRedirects,
+      maxRedirects,
+      abort,
+    );
+  }
+
+  Future<DoxHttpClientStreamedResponse> _sendStreamed(
+    String method,
+    Uri url,
+    Map<String, String>? headers,
+    Stream<List<int>>? body,
+    int? contentLength,
+    Duration? timeout,
+    bool? followRedirects,
+    int? maxRedirects,
+    Future<void>? abort,
+  ) {
     int wait = (timeout ?? this.timeout).inMicroseconds;
     int deadline = wait > 0 ? _clock.elapsedMicroseconds + wait : 0;
     Future<DoxHttpClientStreamedResponse> first = _streamOnce(
