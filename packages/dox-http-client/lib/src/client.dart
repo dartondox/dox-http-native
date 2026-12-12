@@ -535,6 +535,14 @@ typedef DoxHttpRequestListener = void Function(
   Duration elapsed,
 );
 
+/// a function that may give other headers for a request, see
+/// [DoxHttpClient.requestHeaders]. Null keeps [headers].
+typedef DoxHttpRequestHeaders = Map<String, String>? Function(
+  String method,
+  Uri url,
+  Map<String, String>? headers,
+);
+
 /// A fast HTTP client. Rust owns the sockets and parses the answers,
 /// on the thread of the isolate.
 ///
@@ -562,6 +570,31 @@ class DoxHttpClient implements Finalizable {
   /// of the caller. An error in it is dropped. Null by default: then the
   /// cost is one null check.
   static DoxHttpRequestListener? requestListener;
+
+  /// Called before each request of [send] (and `get`, `post` and the
+  /// others) and of [sendStreamed] of every client, with the method, the
+  /// url and the headers of the caller (null when there are none). It
+  /// gives the headers to send instead, eg. to add a header; null keeps
+  /// them. Do not change the map of the caller: give a new one. It runs
+  /// in the zone of the caller, before [requestListener], which gets the
+  /// headers it gave. An error in it is dropped: the request goes with
+  /// the headers of the caller. Null by default: then the cost is one
+  /// null check.
+  static DoxHttpRequestHeaders? requestHeaders;
+
+  static Map<String, String>? _headersOf(
+    DoxHttpRequestHeaders hook,
+    String method,
+    Uri url,
+    Map<String, String>? headers,
+  ) {
+    try {
+      return hook(method, url, headers) ?? headers;
+    } catch (_) {
+      // a hook never fails the request
+      return headers;
+    }
+  }
 
   /// A request with no whole answer in [timeout] fails. `Duration.zero`
   /// is no timeout.
@@ -905,6 +938,8 @@ class DoxHttpClient implements Finalizable {
     bool? followRedirects,
     int? maxRedirects,
   }) {
+    DoxHttpRequestHeaders? hook = requestHeaders;
+    if (hook != null) headers = _headersOf(hook, method, url, headers);
     DoxHttpRequestListener? listener = requestListener;
     if (listener != null) {
       return _told(
@@ -1052,6 +1087,8 @@ class DoxHttpClient implements Finalizable {
     if (contentLength != null && contentLength < 0) {
       throw ArgumentError.value(contentLength, 'contentLength');
     }
+    DoxHttpRequestHeaders? hook = requestHeaders;
+    if (hook != null) headers = _headersOf(hook, method, url, headers);
     DoxHttpRequestListener? listener = requestListener;
     if (listener != null) {
       return _told(
