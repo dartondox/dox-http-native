@@ -1,3 +1,7 @@
+## Unreleased
+
+- New: `DoxHttpClient.requestListener`, a function that gets the method, the url, the request headers, the answer (null when no answer came) and the time of each request of `send` (and of `get`, `post` and the others) and of `sendStreamed`. Null by default: then the cost is one null check.
+
 ## 0.0.6
 
 - `DoxHttpClientResponse.json()` gives the body as a JSON object (`Future<Map<String, dynamic>>`). It decodes the bytes of the body directly, with no `String` of the body between. A body that is not a JSON object fails with a `FormatException`.
