@@ -2255,6 +2255,34 @@ fn stall(addr: SocketAddr) -> SocketAddr {
     addr
 }
 
+std::thread_local! {
+    static DELAY: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static DOWN: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The delay of the race in this test.
+pub(super) fn delay() -> Duration {
+    DELAY.with(|d| d.get()).unwrap_or(RACE_DELAY)
+}
+
+/// A delay so long that only a start by a failure can be the reason for
+/// an answer in the time of a test: no timing in the test.
+fn no_timer() {
+    DELAY.with(|d| d.set(Some(Duration::from_secs(3600))));
+}
+
+/// A connect that is down, as if the network said so.
+#[cfg(unix)]
+pub(super) fn forced_down(stream: &mio::net::TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    DOWN.with(|d| d.borrow().contains(&stream.as_raw_fd()))
+}
+
+#[cfg(not(unix))]
+pub(super) fn forced_down(_: &mio::net::TcpStream) -> bool {
+    false
+}
+
 pub(super) fn stalled_addr(addr: SocketAddr) -> bool {
     STALLED.with(|s| s.borrow().contains(&addr))
 }
@@ -2347,19 +2375,37 @@ fn a_second_address_that_connects_while_the_first_stalls_wins_the_race() {
 
 #[cfg(unix)]
 #[test]
-fn a_racer_that_fails_late_starts_the_next_address_at_once() {
-    // Racer 1 is refused after it started, and the third address (a
-    // working one) must start then, not 250 ms later.
-    let s1 = nowhere(3);
-    let (addr, _) = keep_alive(HELLO);
+fn a_failed_first_connect_starts_the_next_address_at_once() {
+    use std::os::fd::AsRawFd;
+    // A1 stalls, A2 starts as a racer at the delay and stalls, A3 works.
+    // Then A1 fails: A2 takes its place and A3 starts, with no timer.
+    let a1 = nowhere(3);
+    let a2 = nowhere(4);
+    let (a3, count) = keep_alive(HELLO);
     let mut core = new_core(0, 0);
-    let rec = with_alts(get(1, s1), &[dead(), addr]);
+    let mut inb = vec![0u8; 1 << 16];
+    let rec = with_alts(get(1, a1), &[a2, a3]);
+    core.run(&rec, &mut inb).unwrap();
     let start = Instant::now();
-    let a = run_until(&mut core, &rec, 2);
+    while core.racers.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(5));
+        core.run(&[], &mut inb).unwrap();
+    }
+    let (idx, fd) = core
+        .conns
+        .iter()
+        .map(|(i, c)| (i, c.stream.as_raw_fd()))
+        .next()
+        .unwrap();
+    DOWN.with(|d| d.borrow_mut().push(fd));
+    core.drive(idx);
+    // A2 is the first connect now, A3 is the racer: it started at once
+    assert_eq!(core.racers.len(), 1);
+    DOWN.with(|d| d.borrow_mut().clear());
+    let a = run_until(&mut core, &[], 2);
     assert!(a.iter().any(|x| x.status == 200));
-    // 250 ms for the first racer, and not 500 ms for the third
-    let took = start.elapsed();
-    assert!(took < Duration::from_millis(450), "{took:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(unix)]
@@ -2390,19 +2436,20 @@ fn the_first_address_wins_when_it_connects() {
 
 #[test]
 fn an_address_that_fails_hands_over_at_once() {
+    // no timer can start the next address: only the failure does
+    no_timer();
     let (addr, _) = keep_alive(HELLO);
     let mut core = new_core(0, 0);
-    let start = Instant::now();
     let a = run_until(&mut core, &with_alts(get(1, dead()), &[addr]), 2);
     assert!(a.iter().any(|x| x.status == 200));
-    assert!(start.elapsed() < Duration::from_millis(200));
 }
 
 #[test]
 fn all_addresses_failing_is_a_connect_error() {
     let mut core = new_core(0, 0);
     let a = run_until(&mut core, &with_alts(get(1, dead()), &[dead()]), 1);
-    assert_eq!((a[0].status, a[0].error), (0, E_CONNECT));
+    // both addresses were tried: the high byte says 2
+    assert_eq!((a[0].status, a[0].error), (0, E_CONNECT | 2 << 8));
     assert!(core.conns.is_empty());
     assert!(core.racers.is_empty());
 }

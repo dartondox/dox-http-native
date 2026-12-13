@@ -57,7 +57,9 @@
 //!   0  u32 length of the record
 //!   4  u64 id
 //!   12 u16 status (0: the request failed)
-//!   14 u16 error ([E_CONNECT] ...) when the status is 0
+//!   14 u16 error ([E_CONNECT] ...) when the status is 0. For [E_CONNECT]
+//!      the high byte is how many addresses of the request record were
+//!      tried (0: one address), so Dart skips only those.
 //!   16 u32 length of the header lines
 //!   20 u8  kind: [R_WHOLE] ...
 //!   21 3 bytes unused
@@ -266,6 +268,8 @@ struct Race {
     alts: VecDeque<(SocketAddr, u8)>,
     /// the place of the address of the connection's own stream
     first: u8,
+    /// how many places of the record started: the highest place and one
+    started: u8,
     /// when the next one starts, if the others have not connected
     next: Option<Instant>,
     /// keys in `Core::racers`
@@ -278,6 +282,14 @@ struct Racer {
     parent: usize,
     /// its place in the record
     at: u8,
+}
+
+/// How long an address has to connect before the next one starts too.
+fn race_delay() -> Duration {
+    #[cfg(test)]
+    return tests::delay();
+    #[cfg(not(test))]
+    RACE_DELAY
 }
 
 /// A connect to `addr`. In tests some addresses never connect.
@@ -297,6 +309,10 @@ enum Dial {
 }
 
 fn dial(stream: &TcpStream) -> Dial {
+    #[cfg(test)]
+    if tests::forced_down(stream) {
+        return Dial::Down;
+    }
     match stream.take_error() {
         Ok(None) => match stream.peer_addr() {
             Ok(_) => Dial::Up,
@@ -930,6 +946,8 @@ struct Conn {
     /// the connect is a race: it has more addresses (None: one address,
     /// or the race is over)
     race: Option<Box<Race>>,
+    /// how many places of the record started in the race that is over
+    started: u8,
 }
 
 /// An HTTP/2 connection: its protocol state and its requests by stream.
@@ -1578,6 +1596,7 @@ impl Core {
     fn close(&mut self, idx: usize) -> Option<Conn> {
         let mut conn = self.conns.try_remove(idx)?;
         if let Some(race) = conn.race.take() {
+            conn.started = race.started;
             for k in race.racers {
                 self.racers.try_remove(k);
             }
@@ -1622,6 +1641,13 @@ impl Core {
             return self.pump(&key);
         }
         let Some(conn) = self.close(idx) else { return };
+        // a failed connect says how many places of the record it tried
+        let started = conn.started;
+        let error = if error == E_CONNECT {
+            E_CONNECT | u16::from(started) << 8
+        } else {
+            error
+        };
         let key = conn.key;
         if let Some(mux) = conn.h2 {
             let mut subs: Vec<(u32, Sub)> = mux.subs.into_iter().collect();
@@ -1695,6 +1721,7 @@ impl Core {
         };
         race.next = None;
         while let Some((addr, at)) = race.alts.pop_front() {
+            race.started = at + 1;
             let Ok(mut stream) = open(addr) else {
                 continue;
             };
@@ -1718,7 +1745,7 @@ impl Core {
             });
             race.racers.push(k);
             if !race.alts.is_empty() {
-                race.next = Some(now + RACE_DELAY);
+                race.next = Some(now + race_delay());
             }
             break;
         }
@@ -1746,9 +1773,11 @@ impl Core {
                 .registry()
                 .reregister(&mut c.stream, Token(idx), up);
             self.again.push(idx);
-            return;
+            // any failure starts the next address at once
+            return self.start_racer(idx);
         }
         while let Some((addr, at)) = race.alts.pop_front() {
+            race.started = at + 1;
             let Ok(mut stream) = open(addr) else {
                 continue;
             };
@@ -1763,7 +1792,7 @@ impl Core {
             }
             race.first = at;
             c.stream = stream;
-            race.next = (!race.alts.is_empty()).then_some(now + RACE_DELAY);
+            race.next = (!race.alts.is_empty()).then_some(now + race_delay());
             self.again.push(idx);
             return;
         }
@@ -1799,6 +1828,7 @@ impl Core {
         let Some(race) = c.race.take() else {
             return;
         };
+        c.started = race.started;
         let winner = winner.unwrap_or(race.first);
         if winner > 0
             && let Some(req) = &c.req
@@ -1885,15 +1915,21 @@ impl Core {
         }
         let Ok(mut stream) = dialed else {
             self.forget(&key);
-            return self.failed(req.id, E_CONNECT);
+            let tried = if req.alts_n == 0 {
+                0
+            } else {
+                u16::from(first) + 1
+            };
+            return self.failed(req.id, E_CONNECT | tried << 8);
         };
         let _ = stream.set_nodelay(true);
         let race = (!alts.is_empty()).then(|| {
-            let next = self.now + RACE_DELAY;
+            let next = self.now + race_delay();
             self.due = Some(self.due.map_or(next, |old| old.min(next)));
             Box::new(Race {
                 alts,
                 first,
+                started: first + 1,
                 next: Some(next),
                 racers: Vec::new(),
             })
@@ -1932,6 +1968,7 @@ impl Core {
             wait_alpn,
             h2: None,
             race,
+            started: 0,
         });
         self.hosts.entry(key).or_default().count += 1;
     }
