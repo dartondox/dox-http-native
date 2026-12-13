@@ -2244,6 +2244,42 @@ fn the_fuzz_entry_takes_coded_bodies() {
     fuzz(&coded("gzip", &z));
 }
 
+std::thread_local! {
+    static STALLED: std::cell::RefCell<Vec<SocketAddr>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes a connect to `addr` start and never end, as for a host with no
+/// route. The same on any network. Only for the thread of the test.
+fn stall(addr: SocketAddr) -> SocketAddr {
+    STALLED.with(|s| s.borrow_mut().push(addr));
+    addr
+}
+
+pub(super) fn stalled_addr(addr: SocketAddr) -> bool {
+    STALLED.with(|s| s.borrow().contains(&addr))
+}
+
+/// A socket that is not connected and has no connect running: `dial` says
+/// wait for ever.
+#[cfg(unix)]
+pub(super) fn never() -> std::io::Result<mio::net::TcpStream> {
+    use std::os::fd::FromRawFd;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        Ok(mio::net::TcpStream::from_std(StdStream::from_raw_fd(fd)))
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn never() -> std::io::Result<mio::net::TcpStream> {
+    Err(std::io::Error::other("no stall here"))
+}
+
 /// `r` with more addresses after its request bytes, as Dart sends them.
 fn with_alts(mut r: Vec<u8>, more: &[SocketAddr]) -> Vec<u8> {
     for a in more {
@@ -2267,64 +2303,74 @@ fn with_alts(mut r: Vec<u8>, more: &[SocketAddr]) -> Vec<u8> {
     r
 }
 
-/// An address where a connect does not finish, like a host with no route.
-/// On Linux a listener with no room in its queue drops the new connects.
-/// Elsewhere the documentation address 192.0.2.1 may do it. None: this
-/// machine has none. The listener and the connects that fill it stay open
-/// while this lives.
-struct Stalled {
-    addr: SocketAddr,
-    _listener: Option<TcpListener>,
-    _filled: Vec<StdStream>,
+fn dead() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
 }
 
-fn stalled() -> Option<Stalled> {
-    use std::os::fd::AsRawFd;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    unsafe { libc::listen(listener.as_raw_fd(), 0) };
-    let mut filled = Vec::new();
-    for _ in 0..256 {
-        match StdStream::connect_timeout(&addr, Duration::from_millis(100)) {
-            Ok(s) => filled.push(s),
-            Err(_) => {
-                return Some(Stalled {
-                    addr,
-                    _listener: Some(listener),
-                    _filled: filled,
-                });
-            }
-        }
-    }
-    let addr: SocketAddr = "192.0.2.1:9".parse().unwrap();
-    StdStream::connect_timeout(&addr, Duration::from_millis(300))
-        .is_err_and(|e| e.kind() == ErrorKind::TimedOut)
-        .then_some(Stalled {
-            addr,
-            _listener: None,
-            _filled: Vec::new(),
-        })
+fn nowhere(n: u8) -> SocketAddr {
+    stall(format!("192.0.2.{}:9", n).parse().unwrap())
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stalled_first_address_gives_way_to_the_next() {
-    let Some(stall) = stalled() else {
-        eprintln!("no stalled address here");
-        return;
-    };
+    let stall = nowhere(1);
     let (addr, count) = keep_alive(HELLO);
     let mut core = new_core(0, 0);
     let start = Instant::now();
-    let rec = with_alts(get(1, stall.addr), &[addr]);
-    let a = run_until(&mut core, &rec, 1);
-    assert_eq!(a[0].status, 200);
+    let rec = with_alts(get(1, stall), &[addr]);
+    let a = run_until(&mut core, &rec, 2);
+    assert_eq!(a.iter().filter(|x| x.status == 200).count(), 1);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     // the delay of the race, far below the timeout of 5 s
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // Dart hears that the address at place 1 won
+    let won: Vec<_> = a.iter().filter(|x| x.kind == R_WON).collect();
+    assert_eq!((won.len(), won[0].error), (1, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_address_that_connects_while_the_first_stalls_wins_the_race() {
+    let stall = nowhere(2);
+    let (addr, count) = keep_alive(HELLO);
+    let mut core = new_core(0, 0);
+    // stalled first, a refused one starts at the delay, then the server
+    let rec = with_alts(get(1, stall), &[dead(), addr]);
+    let a = run_until(&mut core, &rec, 2);
+    assert!(a.iter().any(|x| x.status == 200));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_racer_that_fails_late_starts_the_next_address_at_once() {
+    // Racer 1 is refused after it started, and the third address (a
+    // working one) must start then, not 250 ms later.
+    let s1 = nowhere(3);
+    let (addr, _) = keep_alive(HELLO);
+    let mut core = new_core(0, 0);
+    let rec = with_alts(get(1, s1), &[dead(), addr]);
+    let start = Instant::now();
+    let a = run_until(&mut core, &rec, 2);
+    assert!(a.iter().any(|x| x.status == 200));
+    // 250 ms for the first racer, and not 500 ms for the third
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(450), "{took:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn many_stalled_addresses_do_not_stop_the_working_one() {
+    let (addr, _) = keep_alive(HELLO);
+    let list: Vec<SocketAddr> = (10..16).map(nowhere).chain([addr]).collect();
+    let mut core = new_core(0, 0);
+    let rec = with_alts(get(1, nowhere(9)), &list);
+    let a = run_until(&mut core, &rec, 2);
+    assert!(a.iter().any(|x| x.status == 200));
 }
 
 #[test]
@@ -2344,50 +2390,59 @@ fn the_first_address_wins_when_it_connects() {
 
 #[test]
 fn an_address_that_fails_hands_over_at_once() {
-    let dead = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let (addr, _) = keep_alive(HELLO);
     let mut core = new_core(0, 0);
     let start = Instant::now();
-    let a = run_until(&mut core, &with_alts(get(1, dead), &[addr]), 1);
-    assert_eq!(a[0].status, 200);
+    let a = run_until(&mut core, &with_alts(get(1, dead()), &[addr]), 2);
+    assert!(a.iter().any(|x| x.status == 200));
     assert!(start.elapsed() < Duration::from_millis(200));
 }
 
 #[test]
 fn all_addresses_failing_is_a_connect_error() {
-    let dead = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let dead2 = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let mut core = new_core(0, 0);
-    let a = run_until(&mut core, &with_alts(get(1, dead), &[dead2]), 1);
+    let a = run_until(&mut core, &with_alts(get(1, dead()), &[dead()]), 1);
     assert_eq!((a[0].status, a[0].error), (0, E_CONNECT));
     assert!(core.conns.is_empty());
     assert!(core.racers.is_empty());
 }
 
 #[test]
-fn a_second_address_that_connects_while_the_first_stalls_wins_the_race() {
-    let Some(stall) = stalled() else {
-        eprintln!("no stalled address here");
-        return;
-    };
-    let dead = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let (addr, count) = keep_alive(HELLO);
+fn an_address_with_a_wrong_family_is_skipped() {
+    let (addr, _) = keep_alive(HELLO);
+    let mut rec = with_alts(get(1, dead()), &[dead(), addr]);
+    // the family byte of the first more address
+    let at = rec.len() - 2 * ALT;
+    rec[at] = 9;
     let mut core = new_core(0, 0);
-    // stalled first, a refused one starts at the delay, then the server
-    let rec = with_alts(get(1, stall.addr), &[dead, addr]);
+    let a = run_until(&mut core, &rec, 2);
+    assert!(a.iter().any(|x| x.status == 200));
+    // the place of the address that won is the one in the record
+    assert!(a.iter().any(|x| x.kind == R_WON && x.error == 2));
+}
+
+#[test]
+fn too_many_more_addresses_fail_the_request() {
+    let mut rec = get(1, dead());
+    rec[39] = 9;
+    let mut core = new_core(0, 0);
     let a = run_until(&mut core, &rec, 1);
+    assert_eq!((a[0].status, a[0].error), (0, E_CONNECT));
+}
+
+#[test]
+fn with_the_whole_sequence_the_record_address_is_only_the_key() {
+    let (key, key_count) = keep_alive(HELLO);
+    let (addr, count) = keep_alive(HELLO);
+    let mut rec = with_alts(get(1, key), &[addr]);
+    rec[39] |= 0x80;
+    let mut core = new_core(0, 0);
+    let a = run_until(&mut core, &rec, 1);
+    assert_eq!(a[0].status, 200);
+    assert_eq!(key_count.load(Ordering::SeqCst), 0);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // the same key: a second request uses the connection again
+    let a = run_until(&mut core, &with_alts(get(2, key), &[addr]), 1);
     assert_eq!(a[0].status, 200);
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }

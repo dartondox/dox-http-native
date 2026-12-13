@@ -26,7 +26,9 @@
 //!   32 u32 timeout in milliseconds (0: none)
 //!   36 u16 length of the server name (the host of an `https://` URL)
 //!   38 u8  kind: [Q_NEW] ...
-//!   39 u8  how many more addresses the payload ends with (only [Q_NEW])
+//!   39 u8  how many more addresses the payload ends with (only [Q_NEW]).
+//!          With bit 7, they are all the addresses to try, in their sequence,
+//!          and the address of the record is only the key of the connection.
 //! - [Q_NEW]: a new request. The payload is the server name and then the raw
 //!   HTTP request (head and body). With [UPLOAD] it is the head only: the
 //!   body comes in [Q_PART] records.
@@ -148,10 +150,12 @@ const PART_MAX: usize = 64 * 1024;
 const SWEEP: Duration = Duration::from_secs(1);
 /// The bytes of one more address in a request record.
 const ALT: usize = 19;
+/// The most more addresses in a request record.
+const ALT_MAX: usize = 8;
 /// How long an address has to connect before the next address starts too.
 const RACE_DELAY: Duration = Duration::from_millis(250);
 /// The token bit of a [Racer]. The rest is its key in `Core::racers`.
-const RACE: usize = 1 << 40;
+const RACE: usize = 1 << (usize::BITS - 1);
 /// How often the helper looks at the stop flag while it waits.
 const TICK: Duration = Duration::from_millis(100);
 
@@ -184,6 +188,9 @@ const R_HEAD: u8 = 1;
 const R_PART: u8 = 2;
 const R_END: u8 = 3;
 const R_PROGRESS: u8 = 4;
+/// The address that connected was not the first one: its place in the
+/// request record is in the error field.
+const R_WON: u8 = 5;
 
 /// Could not connect. Nothing was sent.
 const E_CONNECT: u16 = 1;
@@ -214,14 +221,51 @@ struct Req {
     aborted: bool,
     /// bytes of chunk framing that Rust put in `bytes` so far ([CHUNKED])
     framing: u64,
-    /// more addresses of the host, to race when the first is slow
-    alts: Vec<SocketAddr>,
+    /// The more addresses of the host, as in the record: they race when
+    /// the first is slow. `alts_n` of them. No allocation, and no parse
+    /// before a new connection needs them.
+    alts: [u8; ALT_MAX * ALT],
+    alts_n: u8,
+    /// the more addresses are the whole sequence: the address of the
+    /// record is then only the key of the connection
+    alts_all: bool,
+}
+
+impl Req {
+    /// The addresses to try, in their sequence, with their place in the
+    /// record. `key` is the address of the record. An address with a family
+    /// that is not 4 or 6 is skipped.
+    fn alt_list(&self, key: SocketAddr) -> VecDeque<(SocketAddr, u8)> {
+        let place = u8::from(!self.alts_all);
+        let head = (!self.alts_all).then_some((key, 0u8));
+        head.into_iter()
+            .chain((0..self.alts_n).filter_map(|i| {
+                let a = &self.alts[i as usize * ALT..][..ALT];
+                let port = u16::from_le_bytes([a[1], a[2]]);
+                match a[0] {
+                    6 => {
+                        let mut ip = [0u8; 16];
+                        ip.copy_from_slice(&a[3..]);
+                        Some(((Ipv6Addr::from(ip), port).into(), i + place))
+                    }
+                    4 => Some((
+                        (Ipv4Addr::new(a[3], a[4], a[5], a[6]), port).into(),
+                        i + place,
+                    )),
+                    _ => None,
+                }
+            }))
+            .collect()
+    }
 }
 
 /// The connect race of a connection that has more than one address.
 struct Race {
-    /// the addresses that did not start yet, in their sequence
-    alts: VecDeque<SocketAddr>,
+    /// the addresses that did not start yet, in their sequence, with their
+    /// place in the record (the first address is 0)
+    alts: VecDeque<(SocketAddr, u8)>,
+    /// the place of the address of the connection's own stream
+    first: u8,
     /// when the next one starts, if the others have not connected
     next: Option<Instant>,
     /// keys in `Core::racers`
@@ -232,6 +276,17 @@ struct Race {
 struct Racer {
     stream: TcpStream,
     parent: usize,
+    /// its place in the record
+    at: u8,
+}
+
+/// A connect to `addr`. In tests some addresses never connect.
+fn open(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    #[cfg(test)]
+    if tests::stalled_addr(addr) {
+        return tests::never();
+    }
+    TcpStream::connect(addr)
 }
 
 /// How a connect is going.
@@ -1612,8 +1667,8 @@ impl Core {
         }
     }
 
-    /// Starts the next address of the race of connection `idx` when it is
-    /// time. A connect that fails at once is no start: the next one goes.
+    /// Starts the next address of the race of every connection whose time
+    /// came.
     fn race_timers(&mut self) {
         let now = self.now;
         let list: Vec<usize> = self
@@ -1627,37 +1682,45 @@ impl Core {
             .map(|(idx, _)| idx)
             .collect();
         for idx in list {
-            let Some(race) = self.conns.get_mut(idx).and_then(|c| c.race.as_mut()) else {
+            self.start_racer(idx);
+        }
+    }
+
+    /// Starts the next address of the race of connection `idx` next to the
+    /// first one. A connect that fails at once is no start: the next goes.
+    fn start_racer(&mut self, idx: usize) {
+        let now = self.now;
+        let Some(race) = self.conns.get_mut(idx).and_then(|c| c.race.as_mut()) else {
+            return;
+        };
+        race.next = None;
+        while let Some((addr, at)) = race.alts.pop_front() {
+            let Ok(mut stream) = open(addr) else {
                 continue;
             };
-            race.next = None;
-            while let Some(addr) = race.alts.pop_front() {
-                let Ok(mut stream) = TcpStream::connect(addr) else {
-                    continue;
-                };
-                let _ = stream.set_nodelay(true);
-                let entry = self.racers.vacant_entry();
-                let k = entry.key();
-                let token = Token(RACE | k);
-                let up = Interest::READABLE | Interest::WRITABLE;
-                if self
-                    .poll
-                    .registry()
-                    .register(&mut stream, token, up)
-                    .is_err()
-                {
-                    continue;
-                }
-                entry.insert(Racer {
-                    stream,
-                    parent: idx,
-                });
-                race.racers.push(k);
-                if !race.alts.is_empty() {
-                    race.next = Some(now + RACE_DELAY);
-                }
-                break;
+            let _ = stream.set_nodelay(true);
+            let entry = self.racers.vacant_entry();
+            let k = entry.key();
+            let token = Token(RACE | k);
+            let up = Interest::READABLE | Interest::WRITABLE;
+            if self
+                .poll
+                .registry()
+                .register(&mut stream, token, up)
+                .is_err()
+            {
+                continue;
             }
+            entry.insert(Racer {
+                stream,
+                parent: idx,
+                at,
+            });
+            race.racers.push(k);
+            if !race.alts.is_empty() {
+                race.next = Some(now + RACE_DELAY);
+            }
+            break;
         }
     }
 
@@ -1676,6 +1739,7 @@ impl Core {
         if !race.racers.is_empty() {
             let k = race.racers.remove(0);
             let mut racer = self.racers.remove(k);
+            race.first = racer.at;
             std::mem::swap(&mut c.stream, &mut racer.stream);
             let _ = self
                 .poll
@@ -1684,8 +1748,8 @@ impl Core {
             self.again.push(idx);
             return;
         }
-        while let Some(addr) = race.alts.pop_front() {
-            let Ok(mut stream) = TcpStream::connect(addr) else {
+        while let Some((addr, at)) = race.alts.pop_front() {
+            let Ok(mut stream) = open(addr) else {
                 continue;
             };
             let _ = stream.set_nodelay(true);
@@ -1697,6 +1761,7 @@ impl Core {
             {
                 continue;
             }
+            race.first = at;
             c.stream = stream;
             race.next = (!race.alts.is_empty()).then_some(now + RACE_DELAY);
             self.again.push(idx);
@@ -1714,7 +1779,7 @@ impl Core {
         match dial(&c.stream) {
             Dial::Wait => false,
             Dial::Up => {
-                self.end_race(idx);
+                self.end_race(idx, None);
                 true
             }
             Dial::Down => {
@@ -1724,12 +1789,31 @@ impl Core {
         }
     }
 
-    /// The connect of connection `idx` won: the racers close.
-    fn end_race(&mut self, idx: usize) {
-        if let Some(race) = self.conns.get_mut(idx).and_then(|c| c.race.take()) {
-            for k in race.racers {
-                self.racers.try_remove(k);
-            }
+    /// The connect of connection `idx` won, with the address `winner` of
+    /// the record: the racers close. Dart hears of a winner that is not the
+    /// first address, to try it first the next time.
+    fn end_race(&mut self, idx: usize, winner: Option<u8>) {
+        let Some(c) = self.conns.get_mut(idx) else {
+            return;
+        };
+        let Some(race) = c.race.take() else {
+            return;
+        };
+        let winner = winner.unwrap_or(race.first);
+        if winner > 0
+            && let Some(req) = &c.req
+        {
+            self.ready.push_back(Done {
+                id: req.id,
+                kind: R_WON,
+                status: 0,
+                error: u16::from(winner),
+                lines: Vec::new(),
+                body: Vec::new(),
+            });
+        }
+        for k in race.racers {
+            self.racers.try_remove(k);
         }
     }
 
@@ -1753,7 +1837,7 @@ impl Core {
                     .poll
                     .registry()
                     .reregister(&mut c.stream, Token(parent), up);
-                self.end_race(parent);
+                self.end_race(parent, Some(racer.at));
                 self.again.push(parent);
             }
             Dial::Down => {
@@ -1761,11 +1845,13 @@ impl Core {
                 if let Some(race) = self.conns.get_mut(parent).and_then(|c| c.race.as_mut()) {
                     race.racers.retain(|&i| i != k);
                 }
+                // any failure starts the next address at once
+                self.start_racer(parent);
             }
         }
     }
 
-    fn connect(&mut self, key: Key, mut req: Req) {
+    fn connect(&mut self, key: Key, req: Req) {
         let tls = match &key.name {
             Some(name) => {
                 let made = ServerName::try_from(name.to_string())
@@ -1781,13 +1867,21 @@ impl Core {
         };
         // with one protocol to offer there is nothing to wait for
         let wait_alpn = tls.is_some() && self.tls.alpn_protocols.len() > 1;
-        let mut alts: VecDeque<SocketAddr> = std::mem::take(&mut req.alts).into();
-        let mut dialed = TcpStream::connect(key.addr);
+        let mut alts: VecDeque<(SocketAddr, u8)> = VecDeque::new();
+        let mut first = 0;
+        let mut dialed = Err(ErrorKind::AddrNotAvailable.into());
+        if req.alts_n == 0 {
+            // one address: no list, no race
+            dialed = open(key.addr);
+        } else {
+            alts = req.alt_list(key.addr);
+        }
         // an address that fails at once is no race: the next one is the first
         while dialed.is_err()
-            && let Some(addr) = alts.pop_front()
+            && let Some((addr, at)) = alts.pop_front()
         {
-            dialed = TcpStream::connect(addr);
+            first = at;
+            dialed = open(addr);
         }
         let Ok(mut stream) = dialed else {
             self.forget(&key);
@@ -1799,6 +1893,7 @@ impl Core {
             self.due = Some(self.due.map_or(next, |old| old.min(next)));
             Box::new(Race {
                 alts,
+                first,
                 next: Some(next),
                 racers: Vec::new(),
             })
@@ -2804,27 +2899,19 @@ impl Core {
             (Ipv4Addr::new(rec[16], rec[17], rec[18], rec[19]), port).into()
         };
         let ms = rd32(rec, 32) as u64;
-        let more = rec[39] as usize;
+        let more = (rec[39] & 0x7f) as usize;
+        let all = rec[39] & 0x80 != 0;
+        if more > ALT_MAX {
+            self.open += 1;
+            return self.failed(id, E_CONNECT);
+        }
         let name_len = u16::from_le_bytes([rec[36], rec[37]]) as usize;
         if REQ_HEAD + name_len + more * ALT > rec.len() {
             return;
         }
         let end = rec.len() - more * ALT;
-        let alts: Vec<SocketAddr> = rec[end..]
-            .as_chunks::<ALT>()
-            .0
-            .iter()
-            .map(|a| {
-                let port = u16::from_le_bytes([a[1], a[2]]);
-                if a[0] == 6 {
-                    let mut ip = [0u8; 16];
-                    ip.copy_from_slice(&a[3..]);
-                    (Ipv6Addr::from(ip), port).into()
-                } else {
-                    (Ipv4Addr::new(a[3], a[4], a[5], a[6]), port).into()
-                }
-            })
-            .collect();
+        let mut alts = [0u8; ALT_MAX * ALT];
+        alts[..more * ALT].copy_from_slice(&rec[end..]);
         let name = &rec[REQ_HEAD..REQ_HEAD + name_len];
         let flags = rec[13];
         let deadline = (ms > 0).then(|| self.now + Duration::from_millis(ms));
@@ -2852,6 +2939,8 @@ impl Core {
                 aborted: false,
                 framing: 0,
                 alts,
+                alts_n: more as u8,
+                alts_all: all,
             },
         );
     }

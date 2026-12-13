@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'addresses.dart';
 import 'bindings.dart';
 
 /// True when the native library is loaded and works. A static is per
@@ -237,6 +238,16 @@ abstract class _Pending {
   /// The addresses of the host, and the one in use.
   List<InternetAddress> addresses = const <InternetAddress>[];
   int index = 0;
+
+  /// How many addresses the last record had (the first and the more).
+  int sent = 1;
+
+  /// The place in [addresses] of an address that goes first, or -1. A
+  /// request takes it from the lookup when it starts.
+  int best = -1;
+
+  /// [best] for the last record, or -1 when the record has the sequence.
+  int sentBest = -1;
 
   /// The whole timeout of a request with a body stream, in microseconds.
   /// 0: none, or not such a request.
@@ -510,12 +521,25 @@ class _Hop {
   final bool toGet;
 }
 
+/// The address of a host that won the connect race.
+class _Preferred {
+  _Preferred(this.address, this.until);
+
+  final InternetAddress address;
+
+  /// In microseconds of [DoxHttpClient._clock].
+  final int until;
+}
+
 /// The addresses of a host name, kept for [DoxHttpClient._lookupTime].
 class _Lookup {
   _Lookup(this.until);
 
   /// The addresses, when the lookup is done.
   List<InternetAddress>? addresses;
+
+  /// The place of the address that won the connect race, or -1.
+  int best = -1;
 
   /// The lookup, while it runs.
   Future<List<InternetAddress>>? pending;
@@ -755,6 +779,7 @@ class DoxHttpClient implements Finalizable {
   static const int _rPart = 2;
   static const int _rEnd = 3;
   static const int _rProgress = 4;
+  static const int _rWon = 5;
 
   /// A request body stream is paused while more than [_highWater] bytes
   /// that it gave did not go out. It goes on at [_lowWater].
@@ -774,6 +799,9 @@ class DoxHttpClient implements Finalizable {
 
   /// How long the addresses of a host name are kept.
   static const Duration _lookupTime = Duration(seconds: 30);
+
+  /// How long a winner address from the race is tried first.
+  static const Duration _preferTime = Duration(minutes: 10);
 
   /// Methods that are safe to send again (RFC 9110 9.2.2).
   static const Set<String> _idempotent = <String>{
@@ -829,6 +857,10 @@ class DoxHttpClient implements Finalizable {
   bool _queued = false;
   final Map<int, _Pending> _open = <int, _Pending>{};
   final Map<String, _Lookup> _lookups = <String, _Lookup>{};
+
+  /// The address that connected, when it was not the first one, by host
+  /// name. A host with no IPv6 route then does not wait for the race again.
+  final Map<String, _Preferred> _preferred = <String, _Preferred>{};
 
   /// Sends a GET request.
   Future<DoxHttpClientResponse> get(
@@ -1629,15 +1661,21 @@ class DoxHttpClient implements Finalizable {
       // sync: a lookup that throws is a failed lookup too
       fresh.pending = Future<List<InternetAddress>>.sync(() => _lookup(host))
           .then((List<InternetAddress> addresses) {
-            fresh.addresses = addresses;
+            List<InternetAddress> sorted = interleaveAddresses(addresses);
+            _Preferred? best = _preferred[host];
+            if (best != null && best.until > _clock.elapsedMicroseconds) {
+              fresh.best = sorted.indexOf(best.address);
+            }
+            fresh.addresses = sorted;
             fresh.pending = null;
-            return addresses;
+            return sorted;
           });
       _lookups[host] = known = fresh;
     }
     List<InternetAddress>? addresses = known.addresses;
     if (addresses != null) {
       pending.addresses = addresses;
+      pending.best = known.best;
       return _submit(pending);
     }
     _Lookup entry = known;
@@ -1651,6 +1689,7 @@ class DoxHttpClient implements Finalizable {
       (List<InternetAddress> addresses) {
         if (_closed) return _fail(pending, DoxHttpFailure.clientClosed);
         pending.addresses = addresses;
+        pending.best = entry.best;
         _submit(pending);
       },
       onError: (Object error) {
@@ -1696,8 +1735,22 @@ class DoxHttpClient implements Finalizable {
         : _noName;
     // The next addresses go along: Rust races them against this one, see
     // native/src/client.rs.
-    int extra = pending.addresses.length - pending.index - 1;
-    if (extra > _maxExtra) extra = _maxExtra;
+    int left = pending.addresses.length - pending.index;
+    // An address that won before goes first: the first address of the
+    // record stays the key of the connection, so the requests of the host
+    // keep sharing connections.
+    bool all = pending.best > pending.index;
+    int extra = left - 1;
+    if (all) {
+      extra = left < _maxExtra + 1 ? left : _maxExtra + 1;
+      // the addresses that the record covers, from the index on
+      int others = extra - 1;
+      pending.sent = others + (pending.best <= pending.index + others ? 1 : 0);
+    } else {
+      if (extra > _maxExtra) extra = _maxExtra;
+      pending.sent = 1 + extra;
+    }
+    pending.sentBest = all ? pending.best : -1;
     int size = _reqHead + name.length + request.length + extra * _altSize;
     if (_len + size > _outCap) {
       int cap = _outCap;
@@ -1724,14 +1777,14 @@ class DoxHttpClient implements Finalizable {
     data.setUint16(36, name.length, Endian.little);
     // a new request: kind 0
     data.setUint16(38, 0);
-    data.setUint8(39, extra);
+    data.setUint8(39, all ? extra | 0x80 : extra);
     int at = _len + _reqHead;
     _out.setRange(at, at + name.length, name);
     _out.setRange(at + name.length, at + name.length + request.length, request);
     // each extra address: its family, its port, then 16 bytes
     int tail = _len + size - extra * _altSize;
-    for (int i = 1; i <= extra; i++) {
-      Uint8List other = pending.addresses[pending.index + i].rawAddress;
+    for (int i = all ? 0 : 1; i < (all ? extra : extra + 1); i++) {
+      Uint8List other = _addressAt(pending, i).rawAddress;
       _out[tail] = other.length == 16 ? 6 : 4;
       _out[tail + 1] = pending.url.port & 0xff;
       _out[tail + 2] = pending.url.port >> 8;
@@ -1796,6 +1849,11 @@ class DoxHttpClient implements Finalizable {
       int error = data.getUint16(p + 14, Endian.little);
       int lines = data.getUint32(p + 16, Endian.little);
       int kind = data.getUint8(p + 20);
+      if (kind == _rWon) {
+        _won(_open[id], error);
+        p += size;
+        continue;
+      }
       _Pending? pending = kind == _rWhole ? _open.remove(id) : _open[id];
       if (pending is _WholePending) {
         if (status != 0) {
@@ -1855,12 +1913,42 @@ class DoxHttpClient implements Finalizable {
     }
   }
 
+  /// The address of place [place] of the last record of [pending]: the
+  /// first address is place 0.
+  InternetAddress _addressAt(_Pending pending, int place) {
+    int best = pending.sentBest;
+    if (best < 0) return pending.addresses[pending.index + place];
+    if (place == 0) return pending.addresses[best];
+    int at = pending.index + place - 1;
+    return pending.addresses[at >= best ? at + 1 : at];
+  }
+
+  /// A connect that was not the first address won: try that address first
+  /// for [_preferTime], also after a new lookup. [place] is its place after
+  /// the first address of the record of [pending].
+  void _won(_Pending? pending, int place) {
+    if (pending == null) return;
+    String host = pending.url.host;
+    InternetAddress winner = _addressAt(pending, place);
+    int now = _clock.elapsedMicroseconds;
+    if (_preferred.length >= _maxLookups && !_preferred.containsKey(host)) {
+      _preferred.removeWhere((String _, _Preferred old) => old.until <= now);
+      if (_preferred.length >= _maxLookups) {
+        _preferred.remove(_preferred.keys.first);
+      }
+    }
+    _preferred[host] = _Preferred(winner, now + _preferTime.inMicroseconds);
+    _Lookup? known = _lookups[host];
+    List<InternetAddress>? list = known?.addresses;
+    if (list != null) known!.best = list.indexOf(winner);
+  }
+
   /// Rust gave [error] for [pending], see native/src/client.rs.
   void _failed(_Pending pending, int error) {
     if (error == 1) {
       // Nothing was sent. Rust tried this address and the next ones (up to
       // [_maxExtra]), so only the ones after those are left.
-      pending.index += 1 + _maxExtra;
+      pending.index += pending.sent;
       if (pending.index < pending.addresses.length) return _submit(pending);
       _lookups.remove(pending.url.host);
       return _fail(pending, DoxHttpFailure.connectionFailed);
