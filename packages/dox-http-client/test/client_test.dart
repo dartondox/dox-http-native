@@ -284,6 +284,23 @@ void main() {
     expect(asked, <String>['app.invalid', 'refused.invalid', 'none.invalid']);
   });
 
+  test('an address that does not connect gives way to the next one', () async {
+    // 192.0.2.1 is a documentation address: no route, or no answer
+    DoxHttpClient mine = DoxHttpClient(
+      lookup: (String _) async => <InternetAddress>[
+        InternetAddress('192.0.2.1'),
+        InternetAddress.loopbackIPv4,
+      ],
+    );
+    addTearDown(mine.close);
+    Stopwatch watch = Stopwatch()..start();
+    DoxHttpClientResponse res = await mine.get(
+      Uri.parse('http://two.invalid:${server.port}/echo'),
+    );
+    expect(res.statusCode, 200);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
+  }, timeout: const Timeout(Duration(seconds: 10)));
+
   test('an error status is an answer, not an exception', () async {
     expect((await client.get(base.resolve('/status/404'))).statusCode, 404);
     expect((await client.get(base.resolve('/status/500'))).statusCode, 500);

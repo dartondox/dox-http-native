@@ -723,6 +723,12 @@ class DoxHttpClient implements Finalizable {
   }
 
   static const int _reqHead = 40;
+
+  /// The most addresses after the first that go with a request.
+  static const int _maxExtra = 7;
+
+  /// The bytes of one extra address in a request record.
+  static const int _altSize = 19;
   static const int _resHead = 24;
   static const int _outSize = 1 << 16;
   static const int _inSize = 1 << 18;
@@ -1688,7 +1694,11 @@ class DoxHttpClient implements Finalizable {
     Uint8List name = pending.flags & _tls != 0
         ? utf8.encode(pending.url.host)
         : _noName;
-    int size = _reqHead + name.length + request.length;
+    // The next addresses go along: Rust races them against this one, see
+    // native/src/client.rs.
+    int extra = pending.addresses.length - pending.index - 1;
+    if (extra > _maxExtra) extra = _maxExtra;
+    int size = _reqHead + name.length + request.length + extra * _altSize;
     if (_len + size > _outCap) {
       int cap = _outCap;
       while (cap < _len + size) {
@@ -1714,9 +1724,21 @@ class DoxHttpClient implements Finalizable {
     data.setUint16(36, name.length, Endian.little);
     // a new request: kind 0
     data.setUint16(38, 0);
+    data.setUint8(39, extra);
     int at = _len + _reqHead;
     _out.setRange(at, at + name.length, name);
-    _out.setRange(at + name.length, _len + size, request);
+    _out.setRange(at + name.length, at + name.length + request.length, request);
+    // each extra address: its family, its port, then 16 bytes
+    int tail = _len + size - extra * _altSize;
+    for (int i = 1; i <= extra; i++) {
+      Uint8List other = pending.addresses[pending.index + i].rawAddress;
+      _out[tail] = other.length == 16 ? 6 : 4;
+      _out[tail + 1] = pending.url.port & 0xff;
+      _out[tail + 2] = pending.url.port >> 8;
+      _out.fillRange(tail + 3, tail + _altSize, 0);
+      _out.setRange(tail + 3, tail + 3 + other.length, other);
+      tail += _altSize;
+    }
     _len += size;
 
     if (_open.isEmpty) {
@@ -1836,8 +1858,9 @@ class DoxHttpClient implements Finalizable {
   /// Rust gave [error] for [pending], see native/src/client.rs.
   void _failed(_Pending pending, int error) {
     if (error == 1) {
-      // nothing was sent: the next address of the host may work
-      pending.index++;
+      // Nothing was sent. Rust tried this address and the next ones (up to
+      // [_maxExtra]), so only the ones after those are left.
+      pending.index += 1 + _maxExtra;
       if (pending.index < pending.addresses.length) return _submit(pending);
       _lookups.remove(pending.url.host);
       return _fail(pending, DoxHttpFailure.connectionFailed);
