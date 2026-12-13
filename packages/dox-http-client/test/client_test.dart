@@ -284,6 +284,87 @@ void main() {
     expect(asked, <String>['app.invalid', 'refused.invalid', 'none.invalid']);
   });
 
+  test('an address that does not connect gives way to the next one', () async {
+    // 192.0.2.1 is a documentation address: no route, or no answer
+    DoxHttpClient mine = DoxHttpClient(
+      lookup: (String _) async => <InternetAddress>[
+        InternetAddress('192.0.2.1'),
+        InternetAddress.loopbackIPv4,
+      ],
+    );
+    addTearDown(mine.close);
+    Stopwatch watch = Stopwatch()..start();
+    DoxHttpClientResponse res = await mine.get(
+      Uri.parse('http://two.invalid:${server.port}/echo'),
+    );
+    expect(res.statusCode, 200);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
+  }, timeout: const Timeout(Duration(seconds: 10)));
+
+  test('more than 8 addresses that refuse give way to a good one', () async {
+    // nothing listens on ::1 at this port: refused at once
+    DoxHttpClient mine = DoxHttpClient(
+      lookup: (String _) async => <InternetAddress>[
+        for (int i = 0; i < 12; i++) InternetAddress.loopbackIPv6,
+        InternetAddress.loopbackIPv4,
+      ],
+    );
+    addTearDown(mine.close);
+    DoxHttpClientResponse res = await mine.get(
+      Uri.parse('http://many.invalid:${server.port}/echo'),
+    );
+    expect(res.statusCode, 200);
+  }, timeout: const Timeout(Duration(seconds: 10)));
+
+  test('8 stalled addresses of one family do not hide the other family', () async {
+    // 2001:db8::1 is a documentation address: it has no route, so a
+    // connect gives no answer. Where it fails at once, the test shows nothing.
+    InternetAddress stalled = InternetAddress('2001:db8::1');
+    Stopwatch probe = Stopwatch()..start();
+    try {
+      await Socket.connect(
+        stalled,
+        9,
+        timeout: const Duration(milliseconds: 400),
+      );
+    } catch (_) {
+      // a stall ends with the timeout of the probe, a refusal sooner
+    }
+    if (probe.elapsedMilliseconds < 350) {
+      markTestSkipped('this network refuses the address at once');
+      return;
+    }
+    DoxHttpClient mine = DoxHttpClient(
+      timeout: const Duration(seconds: 5),
+      lookup: (String _) async => <InternetAddress>[
+        for (int i = 0; i < 8; i++) stalled,
+        InternetAddress.loopbackIPv4,
+      ],
+    );
+    addTearDown(mine.close);
+    Stopwatch watch = Stopwatch()..start();
+    Uri url = Uri.parse('http://eight.invalid:${server.port}/echo');
+    expect((await mine.get(url)).statusCode, 200);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+    // the address that won goes first now: no wait for the race
+    watch.reset();
+    expect(
+      (await mine.get(
+        url,
+        headers: <String, String>{'connection': 'close'},
+      )).statusCode,
+      200,
+    );
+    expect(
+      (await mine.get(
+        url,
+        headers: <String, String>{'connection': 'close'},
+      )).statusCode,
+      200,
+    );
+    expect(watch.elapsed, lessThan(const Duration(milliseconds: 200)));
+  }, timeout: const Timeout(Duration(seconds: 20)));
+
   test('an error status is an answer, not an exception', () async {
     expect((await client.get(base.resolve('/status/404'))).statusCode, 404);
     expect((await client.get(base.resolve('/status/500'))).statusCode, 500);

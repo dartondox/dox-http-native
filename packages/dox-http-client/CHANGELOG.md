@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fix: a request to a host with an IPv6 address and an IPv4 address timed out when the machine has no IPv6 route. The client now tries all addresses of the host, as RFC 8305 (Happy Eyeballs) says. It puts the addresses of the two families in turn, so a host with many IPv6 addresses does not hide its IPv4 addresses. If an address has not connected after 250 ms, the next address starts too. The first address that connects wins. An address that fails lets the next address start at once. The client remembers an address that won after the first address, for 10 minutes, and tries it first for the next connections to the host. The request timeout is the same as before.
+
 ## 0.0.8
 
 - New: `DoxHttpClient.requestHeaders`, a function that gets the method, the url and the headers of each request of `send` (and of `get`, `post` and the others) and of `sendStreamed`, and may give other headers to send, eg. with one more header. `requestListener` gets the headers it gave. Null by default: then the cost is one null check.
