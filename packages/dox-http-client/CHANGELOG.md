@@ -1,4 +1,4 @@
-## Unreleased
+## 0.0.10
 
 - New: request objects with the same members as those of `package:http`. Code for `package:http` works when you change only the names. `DoxHttpRequest` (`body`, `bodyBytes`, `bodyFields`), `DoxHttpStreamedRequest` (`sink`), `DoxHttpMultipartRequest` (`fields`, `files`) and `DoxHttpMultipartFile` (`fromBytes`, `fromString`, `fromPath`) are new. `DoxHttpBaseRequest` is their base class. `send({client})` gives a `DoxHttpClientStreamedResponse`.
 - A multipart body has the same bytes as the body of `MultipartRequest` of `package:http`.
