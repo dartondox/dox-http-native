@@ -4,10 +4,14 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'addresses.dart';
 import 'bindings.dart';
+
+part 'multipart.dart';
+part 'request.dart';
 
 /// True when the native library is loaded and works. A static is per
 /// isolate, so each isolate checks the library and calls `dox_client_init`
@@ -162,6 +166,23 @@ class DoxHttpClientResponse extends DoxHttpClientResponseHead {
     super.lines,
     this.bodyBytes,
   ) : super._();
+
+  /// Reads the whole body of [response] and gives the answer with it, like
+  /// `Response.fromStream` of `package:http`.
+  static Future<DoxHttpClientResponse> fromStream(
+    DoxHttpClientStreamedResponse response,
+  ) async {
+    BytesBuilder bytes = BytesBuilder(copy: false);
+    await for (Uint8List part in response.body) {
+      bytes.add(part);
+    }
+    return DoxHttpClientResponse._(
+      response.url,
+      response.statusCode,
+      response._lines,
+      bytes.takeBytes(),
+    );
+  }
 
   /// The body as bytes.
   final Uint8List bodyBytes;

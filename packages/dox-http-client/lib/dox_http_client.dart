@@ -11,4 +11,9 @@ export 'src/client.dart'
         DoxHttpClientStreamedResponse,
         DoxHttpFailure,
         DoxHttpRequestHeaders,
-        DoxHttpRequestListener;
+        DoxHttpRequestListener,
+        DoxHttpBaseRequest,
+        DoxHttpRequest,
+        DoxHttpStreamedRequest,
+        DoxHttpMultipartRequest,
+        DoxHttpMultipartFile;
