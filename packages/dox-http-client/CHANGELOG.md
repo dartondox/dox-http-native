@@ -5,6 +5,22 @@
 - `send()` with no client makes a client for one request. That client closes when the answer body ends, when you cancel the answer body, or when the request fails.
 - New: `DoxHttpClientResponse.fromStream(response)` reads the whole body of a `DoxHttpClientStreamedResponse`.
 - Like `package:http`: the text body and `fromString` use the `charset` of the `content-type` (`encoding`), only `GET` and `HEAD` follow redirects, and `persistentConnection = false` sends `connection: close`. A streamed request with `contentLength = 0` that gets bytes fails with `badRequestBody`.
+- New: `package:dox_http_client/testing.dart` with `DoxHttpMockClient`, a client for tests like `MockClient`. A function gives the answers.
+- New: public constructors for answers: `DoxHttpClientResponse(body, statusCode)`, `DoxHttpClientResponse.bytes` and `DoxHttpClientStreamedResponse(stream, statusCode)`.
+- New: `DoxHttpBaseClient`, a base class for a client that wraps another client, like `BaseClient`. A subclass writes only `sendRequest`. A `timeout` of a call is for the full call. With none, the limit is `timeout` of the wrapper (30 seconds). `DoxHttpClient.sendRequest(request)` sends a request object.
+- New: `package:dox_http_client/retry.dart` with `DoxHttpRetryClient`, like `RetryClient`. It sends a failed request again.
+- New: `package:dox_http_client/functions.dart` with `get`, `head`, `post`, `put`, `patch`, `delete`, `read` and `readBytes` for one request with no client.
+- New: `abortTrigger` and `timeout` of the request objects. A request object that does not set `timeout` or `maxRedirects` uses the value of the client. If the client has `followRedirects: false`, no request object follows a redirect.
+- New: `body` of `post`, `put`, `patch` and `delete` can be a `String`, a `List<int>` or a `Map<String, String>` (a form). `encoding` sets its encoding.
+- New: `read` and `readBytes` of the client. A status of 400 or more fails with a `DoxHttpStatusException`.
+- New: `request`, `contentLength`, `isRedirect`, `persistentConnection` and `headersSplitValues` of an answer.
+- New: `toBytes()`, `bytesToString()` and `toStringStream()` of a `DoxHttpClientStreamedResponse`.
+- Changed: `res.body` uses the charset of the `content-type` header. With no charset, or with a charset that Dart does not know, it uses UTF-8 as before.
+- Fix: a text body whose `content-type` header names `iso-8859-1` went out as UTF-8. It goes out in that charset now.
+- These classes in your code need a change:
+  - A class with `implements DoxHttpClient` must have the new methods. Extend `DoxHttpBaseClient` to get them.
+  - A class with `extends DoxHttpClient` or `implements DoxHttpClient` that has its own `post`, `put`, `patch` or `delete` must use `Object? body` and must have `Encoding? encoding`.
+  - A class with `implements DoxHttpClientResponse` or `implements DoxHttpClientStreamedResponse` must have the new getters and methods.
 
 ## 0.0.9
 

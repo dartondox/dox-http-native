@@ -74,25 +74,64 @@ DoxHttpClientResponse res = await client.post(
 );
 ```
 
+`body` can also be a `List<int>` (bytes) or a `Map<String, String>` (a form):
+
+```dart
+await client.post(url, body: <String, String>{'name': 'Dox'});
+```
+
+A form goes out as `application/x-www-form-urlencoded`. `encoding` sets the encoding of a text or of a form. The default is UTF-8.
+
 For other methods, use `send`:
 
 ```dart
 await client.send('OPTIONS', Uri.parse('http://127.0.0.1:8080/users'));
 ```
 
-The client sets the `host`, `content-length` and `accept-encoding` headers. A text body with no `content-type` header goes out as `text/plain; charset=utf-8`.
+The client sets the `host`, `content-length` and `accept-encoding` headers. A text body with no `content-type` header goes out as `text/plain; charset=utf-8`. If the `content-type` header names the charset `iso-8859-1`, the text goes out in that charset.
+
+`read` and `readBytes` send a `GET` request and give only the body:
+
+```dart
+String page = await client.read(Uri.parse('https://example.com'));
+```
+
+If the status is 400 or more, they fail with a `DoxHttpStatusException`. It is also a `DoxHttpClientException`.
+
+### Send one request with no client
+
+`functions.dart` has the functions `get`, `head`, `post`, `put`, `patch`, `delete`, `read` and `readBytes`. Import it with a prefix, because these names are short:
+
+```dart
+import 'package:dox_http_client/functions.dart' as http;
+
+http.DoxHttpClientResponse res = await http.get(url);
+```
+
+Each function makes a client with no timeout and closes it after the answer. For more than one request, make one `DoxHttpClient`.
 
 ## Read the answer
 
 ```dart
 res.statusCode; // 200
 res.reasonPhrase; // 'OK', or null (HTTP/2 has none)
-res.body; // the body as text (UTF-8)
+res.body; // the body as text
 res.bodyBytes; // the body as bytes
 res.headers; // all headers, names in lower case
 res.header('Content-Type'); // one header, or null
+res.headersSplitValues['set-cookie']; // each value of a header, as a list
 res.url; // the URL that gave this answer
+res.request; // the request of this answer
+res.contentLength; // the length of the body
+res.isRedirect; // true for a redirect, see below
+res.persistentConnection; // false when the server sent `connection: close`
 ```
+
+`res.body` uses the charset of the `content-type` header. If there is no charset, or if Dart does not know the charset, it uses UTF-8.
+
+`res.isRedirect` has the rules of `dart:io`. It is `true` for status 301, 302, 303, 307 and 308 of a `GET` or `HEAD` request. For a `POST` request, it is `true` only for status 303. For other methods, it is `false`.
+
+`res.request` uses your header map and your bytes, not a copy. Do not change them before you read `res.request`.
 
 An answer with an error status, for example 404 or 500, is an answer and not an exception.
 
@@ -148,12 +187,12 @@ When no answer comes, the future fails with a `DoxHttpClientException`. Its `fai
 | `connectionFailed` | The server did not accept the connection. Nothing was sent. |
 | `timeout` | The full answer did not come in the timeout. The timeout includes the lookup of the host name. |
 | `connectionClosed` | The connection closed before the answer was complete. |
-| `badResponse` | The answer is not correct HTTP. |
+| `badResponse` | The answer is not correct HTTP. A `DoxHttpStatusException` of `read` and `readBytes` also has this value. |
 | `responseTooBig` | The body is larger than `maxResponseSize`. |
 | `tlsFailed` | TLS failed. For example, the certificate is not trusted or is for a different host name. |
 | `clientClosed` | `close()` ran before the answer came. |
 | `tooManyRedirects` | The request got more redirects than `maxRedirects`. |
-| `aborted` | The `abort` future of `sendStreamed` completed before the end of the answer. |
+| `aborted` | The `abort` future of `sendStreamed`, or the `abortTrigger` of a request, completed before the end of the answer. |
 | `badRequestBody` | The body stream of `sendStreamed` gave more or fewer bytes than `contentLength`. |
 
 ## Redirects
@@ -256,6 +295,8 @@ abort.complete();
 - After the head, the body gets that failure as an error event. Then the body closes.
 - After the end of the body, `abort` does nothing.
 
+The answer can also give you its whole body. `toBytes()` gives the bytes and `bytesToString()` gives the text. `toStringStream()` gives the text in parts.
+
 ## Request objects and forms
 
 `DoxHttpRequest`, `DoxHttpStreamedRequest` and `DoxHttpMultipartRequest` have the same members as `Request`, `StreamedRequest` and `MultipartRequest` of `package:http`. Code for `package:http` works when you change only the names. `DoxHttpMultipartFile` is `MultipartFile` and `DoxHttpClientResponse.fromStream` is `Response.fromStream`.
@@ -278,9 +319,115 @@ DoxHttpClientResponse res = await DoxHttpClientResponse.fromStream(
 - `contentType` of a file is a `String`, for example `'image/png'`.
 - `bodyFields` of `DoxHttpRequest` sends a form as `application/x-www-form-urlencoded`.
 - The text body uses `encoding`: the `charset` of the `content-type` header, or UTF-8. `fromString` uses the `charset` of its `contentType` in the same way.
+- `abortTrigger` stops the request when that future completes, like `AbortableRequest`: `DoxHttpRequest('GET', url, abortTrigger: abort.future)`. The failure is `aborted`.
+- `timeout` is the time until the head of the answer is there. If you do not set `timeout` or `maxRedirects`, the request uses the value of the client.
+- If the client has `followRedirects: false`, no request object follows a redirect.
+- `client.sendRequest(req)` is the same as `req.send(client: client)`.
 - Only `GET` and `HEAD` requests follow redirects, like `package:http` on `dart:io`. Other methods get the redirect answer.
 - `persistentConnection = false` sends `connection: close`.
 - `requestHeaders` and `requestListener` also get these requests.
+
+## Wrap a client
+
+To change each request of a client, extend `DoxHttpBaseClient` and write `sendRequest`. `get`, `post`, `send`, `sendStreamed` and the others all call it. The wrapper works where a `DoxHttpClient` is expected:
+
+```dart
+class TokenClient extends DoxHttpBaseClient {
+  TokenClient(this.inner, this.token);
+
+  final DoxHttpClient inner;
+  final String token;
+
+  @override
+  Future<DoxHttpClientStreamedResponse> sendRequest(
+    DoxHttpBaseRequest request,
+  ) {
+    request.headers['authorization'] = 'Bearer $token';
+    return inner.sendRequest(request);
+  }
+
+  @override
+  void close() => inner.close();
+}
+```
+
+Change the request that you get and send it to the inner client, as in the example. Then the timeout and the redirects are the same as with no wrapper.
+
+If you make a new request in `sendRequest`, these rules apply:
+
+- The new request is a request object. For example, a `POST` does not follow redirects.
+- `maxRedirects` of the request that you get is 5 when the call gives no value. If you copy it, it replaces the value of the inner client. Set the value that you want.
+- Copy `timeout` and `abortTrigger` to the new request. When the call gets a timeout, `abortTrigger` completes. Then the inner client stops the new request and closes its connection.
+
+The timeout of `get`, `post`, `send` and the others has these rules:
+
+- A `timeout` that you give to the call is for the full call. This includes all requests of the wrapper and the full answer.
+- If you give no `timeout`, the limit is `timeout` of the wrapper. The default is 30 seconds.
+- That default limit is off while the inner client does the request of the call, because the inner client has its own timeout. Then the limit starts again.
+- `sendStreamed` and request objects give their timeout to `sendRequest`. The client that sends the request must obey it.
+
+If the wrapper makes new requests and the inner client has a longer timeout, override `timeout`:
+
+```dart
+@override
+Duration get timeout => inner.timeout;
+```
+
+The hooks `requestHeaders` and `requestListener` run one time for each request that goes to the network.
+
+## Send a failed request again
+
+`DoxHttpRetryClient` sends a request again when the answer has status 503. It does this 3 times at most:
+
+```dart
+import 'package:dox_http_client/retry.dart';
+
+final DoxHttpClient client = DoxHttpRetryClient(DoxHttpClient());
+```
+
+- `when` and `whenError` select the answers and the errors that cause a new try. By default, an error does not cause a new try.
+- `delay` and `retryDelay` give the time before a new try. `DoxHttpRetryClient.withDelays` gets a list of times.
+- `onRetry` runs before each new try.
+- The timeout is for one try. If you wrap the retry client and give a `timeout` to a call of the wrapper, that timeout stops all tries.
+- While the client reads a streamed request body, the timeout is for the wait for each part.
+- The client reads the whole request body into memory before the first try.
+- An abort stops the tries.
+
+CAUTION: A NEW TRY OF A `POST` REQUEST CAN DO THE WORK TWO TIMES ON THE SERVER. USE `when` AND `whenError` TO SELECT ONLY SAFE CASES.
+
+## Test your code with a fake client
+
+`DoxHttpMockClient` gives the answers of your function and sends nothing:
+
+```dart
+import 'package:dox_http_client/testing.dart';
+
+Future<DoxHttpClientResponse> answer(DoxHttpRequest request) async {
+  return DoxHttpClientResponse(
+    '{"id":1}',
+    200,
+    headers: <String, String>{'content-type': 'application/json'},
+  );
+}
+
+final DoxHttpClient client = DoxHttpMockClient(answer);
+```
+
+- `DoxHttpClientResponse.bytes` makes an answer from bytes. `DoxHttpClientStreamedResponse` makes one from a stream.
+- `DoxHttpMockClient.streaming` gets the request body as a stream and gives the answer body as a stream.
+- `get`, `post` and `send` fail with `timeout` when your function gives no answer in the timeout. The default is 30 seconds.
+- The fake does not use the redirects and the abort future of a request. Your function can use them.
+
+## Differences from package:http
+
+- `res.body` uses UTF-8 when the answer names no charset. `package:http` uses Latin-1 for most types. If the bytes are not correct, `res.body` does not fail.
+- A direct call, for example `client.post`, follows redirects also for methods other than `GET` and `HEAD`. A request object does not.
+- A text body with a charset that Dart does not know goes out as UTF-8. The same applies to a character that is not in the charset. `package:http` throws an error.
+- A direct call with a text body and no `encoding` does not add a charset to your `content-type` header.
+- `DoxHttpMockClient` puts the request into an answer that has none. The header names of an answer that you make become lower case.
+- `isRedirect` and `contentLength` have the rules of `package:http`. `persistentConnection` is `true` for an HTTP/1.0 answer with no `connection` header.
+- `DoxHttpRetryClient` sends a streamed body with a `content-length` header, because it knows the length. An abort stops the wait between two tries immediately.
+- `DoxHttpBaseClient` is not a mixin. Use `extends`.
 
 ## Use it with package:http
 
@@ -420,7 +567,7 @@ Call `close()` when the client is not necessary any more. If you do not, the con
 - It does not speak HTTP/3.
 - It speaks HTTP/2 only on `https://`. An `http://` URL uses HTTP/1.1.
 - `send` keeps each request body and each answer body in memory. `sendStreamed` does not.
-- It sends a request again one time only, and only in the cases that the sections "Send a request again" and "HTTP/2" give.
+- It sends a request again one time only, and only in the cases that the sections "Send a request again" and "HTTP/2" give. For more tries, use `DoxHttpRetryClient`.
 
 ## Fuzz tests
 

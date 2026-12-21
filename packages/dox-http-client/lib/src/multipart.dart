@@ -20,8 +20,12 @@ class DoxHttpMultipartRequest extends DoxHttpBaseRequest {
   /// With no [boundary], the request makes a random one of 70 characters,
   /// like package:http. A [boundary] that you give must not be in the
   /// data, and can have at most 70 characters.
-  DoxHttpMultipartRequest(super.method, super.url, {String? boundary})
-    : boundary = boundary ?? _randomBoundary();
+  DoxHttpMultipartRequest(
+    super.method,
+    super.url, {
+    String? boundary,
+    super.abortTrigger,
+  }) : boundary = boundary ?? _randomBoundary();
 
   /// The boundary between the parts of the body.
   final String boundary;
