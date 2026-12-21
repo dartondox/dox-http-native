@@ -29,8 +29,9 @@ typedef DoxHttpMockStreamHandler =
 /// DoxHttpClient client = DoxHttpMockClient(answer);
 /// ```
 ///
-/// It does not look at `timeout`, `abortTrigger` and `followRedirects` of a
-/// request: the function can. The hooks of [DoxHttpClient] do not run. An
+/// `get`, `post`, `send` and the others have their timeout: 30 seconds when
+/// the call gives none. It does not look at `abortTrigger` and
+/// `followRedirects` of a request: the function can. The hooks of [DoxHttpClient] do not run. An
 /// answer with no `request` or `url` gets those of the request.
 class DoxHttpMockClient extends DoxHttpBaseClient {
   /// The function gets each request with its whole body.

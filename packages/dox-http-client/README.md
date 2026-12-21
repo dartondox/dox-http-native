@@ -123,11 +123,15 @@ res.headersSplitValues['set-cookie']; // each value of a header, as a list
 res.url; // the URL that gave this answer
 res.request; // the request of this answer
 res.contentLength; // the length of the body
-res.isRedirect; // true for a redirect that was not followed
+res.isRedirect; // true for a redirect, see below
 res.persistentConnection; // false when the server sent `connection: close`
 ```
 
 `res.body` uses the charset of the `content-type` header. If there is no charset, or if Dart does not know the charset, it uses UTF-8.
+
+`res.isRedirect` has the rules of `dart:io`. It is `true` for status 301, 302, 303, 307 and 308 of a `GET` or `HEAD` request. For a `POST` request, it is `true` only for status 303. For other methods, it is `false`.
+
+`res.request` uses your header map and your bytes, not a copy. Do not change them before you read `res.request`.
 
 An answer with an error status, for example 404 or 500, is an answer and not an exception.
 
@@ -316,7 +320,8 @@ DoxHttpClientResponse res = await DoxHttpClientResponse.fromStream(
 - `bodyFields` of `DoxHttpRequest` sends a form as `application/x-www-form-urlencoded`.
 - The text body uses `encoding`: the `charset` of the `content-type` header, or UTF-8. `fromString` uses the `charset` of its `contentType` in the same way.
 - `abortTrigger` stops the request when that future completes, like `AbortableRequest`: `DoxHttpRequest('GET', url, abortTrigger: abort.future)`. The failure is `aborted`.
-- `timeout` is the time until the head of the answer is there. If you do not set `timeout`, `followRedirects` or `maxRedirects`, the request uses the value of the client.
+- `timeout` is the time until the head of the answer is there. If you do not set `timeout` or `maxRedirects`, the request uses the value of the client.
+- If the client has `followRedirects: false`, no request object follows a redirect.
 - `client.sendRequest(req)` is the same as `req.send(client: client)`.
 - Only `GET` and `HEAD` requests follow redirects, like `package:http` on `dart:io`. Other methods get the redirect answer.
 - `persistentConnection = false` sends `connection: close`.
@@ -344,6 +349,19 @@ class TokenClient extends DoxHttpBaseClient {
   @override
   void close() => inner.close();
 }
+```
+
+Change the request that you get and send it to the inner client, as in the example. Then the timeout and the redirects are the same as with no wrapper.
+
+If you make a new request in `sendRequest`, these rules apply:
+
+- The new request is a request object. For example, a `POST` does not follow redirects.
+- `maxRedirects` of the request that you get is 5 when the call gives no value. If you copy it, it replaces the value of the inner client. Set the value that you want.
+- The timeout of `get`, `post` and `send` is for the full answer. If the call gives no timeout, it is `timeout` of the wrapper, which is 30 seconds. The wrapper does not know the timeout of the inner client. To use that value, override `timeout`:
+
+```dart
+@override
+Duration get timeout => inner.timeout;
 ```
 
 The hooks `requestHeaders` and `requestListener` run one time for each request that goes to the network.
@@ -387,7 +405,8 @@ final DoxHttpClient client = DoxHttpMockClient(answer);
 
 - `DoxHttpClientResponse.bytes` makes an answer from bytes. `DoxHttpClientStreamedResponse` makes one from a stream.
 - `DoxHttpMockClient.streaming` gets the request body as a stream and gives the answer body as a stream.
-- The fake does not use the timeout, the redirects and the abort future of a request. Your function can use them.
+- `get`, `post` and `send` fail with `timeout` when your function gives no answer in the timeout. The default is 30 seconds.
+- The fake does not use the redirects and the abort future of a request. Your function can use them.
 
 ## Differences from package:http
 

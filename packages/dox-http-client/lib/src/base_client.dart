@@ -30,9 +30,19 @@ import 'client.dart';
 /// A request that [sendRequest] gives to a [DoxHttpClient] has the options
 /// of the call: the timeout, the redirects and the `abort` future. An
 /// option that the call does not give is that of the [DoxHttpClient].
-/// So a call goes the same way as with no wrapper. Send the request that
-/// you got when you can: a new request object has the rules of
-/// `package:http`, eg. a `POST` does not follow redirects.
+/// So a call goes the same way as with no wrapper.
+///
+/// Change the request that you got and send it on, when you can. A new
+/// request object that you make has the rules of `package:http`:
+///
+/// - A `POST` does not follow redirects.
+/// - `followRedirects`, `maxRedirects` and `timeout` of the old request do
+///   not say if somebody set them. A copy of them sets `maxRedirects` to 5
+///   for a call that gave none. No request object follows a redirect when
+///   the [DoxHttpClient] has `followRedirects: false`.
+/// - The timeout of `get`, `post`, [send] and the others is that of the
+///   call, or [timeout] of this class. This class can not know the timeout
+///   of the inner client: override [timeout] to give it.
 ///
 /// The hooks [DoxHttpClient.requestHeaders] and
 /// [DoxHttpClient.requestListener] run when a [DoxHttpClient] sends a
@@ -65,7 +75,7 @@ abstract class DoxHttpBaseClient with DoxHttpMethods implements DoxHttpClient {
       followRedirects,
       maxRedirects,
     );
-    return DoxHttpClientResponse.fromStream(await sendRequest(request));
+    return runWhole(this, request, this.timeout);
   }
 
   @override
@@ -95,11 +105,16 @@ abstract class DoxHttpBaseClient with DoxHttpMethods implements DoxHttpClient {
     );
   }
 
-  /// Only for code that reads it, like the next three. A wrapper can give
-  /// those of its inner client.
+  /// The timeout for the whole answer of `get`, `post`, [send] and the
+  /// others when the call gives none: 30 seconds, like [DoxHttpClient].
+  /// `Duration.zero` is no timeout. It does not count when a
+  /// [DoxHttpClient] gets the request of the call itself: then its own
+  /// timeout counts.
   @override
-  Duration get timeout => Duration.zero;
+  Duration get timeout => const Duration(seconds: 30);
 
+  /// Only for code that reads it, like the next two. A wrapper can give
+  /// those of its inner client.
   @override
   bool get followRedirects => true;
 

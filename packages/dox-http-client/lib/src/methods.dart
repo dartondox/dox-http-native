@@ -223,6 +223,8 @@ Future<DoxHttpClientResponse> _sendEncoded(
   if (encoding != null) request.encoding = encoding;
   if (body is String) {
     request.body = body;
+  } else if (body is Uint8List) {
+    request.bodyBytes = body;
   } else if (body is List) {
     request.bodyBytes = body.cast<int>();
   } else if (body is Map) {

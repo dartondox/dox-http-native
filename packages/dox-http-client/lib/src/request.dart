@@ -51,8 +51,7 @@ abstract class DoxHttpBaseRequest {
   /// If the client goes to the new address of a redirect. Like
   /// package:http on `dart:io`, only `GET` and `HEAD` follow redirects:
   /// other methods, and a request with a body, get the redirect answer.
-  /// When you do not set it, [DoxHttpClient.followRedirects] of the client
-  /// counts.
+  /// With [DoxHttpClient.followRedirects] false, no request object follows.
   bool get followRedirects => _followRedirects ?? true;
   bool? _followRedirects;
   set followRedirects(bool value) {
@@ -97,6 +96,9 @@ abstract class DoxHttpBaseRequest {
   /// own `send`, so the timeout, the redirects and the sending again are
   /// those of a direct call.
   bool _whole = false;
+
+  /// The client that got this request has its timeout, see [_WholeCall].
+  bool _taken = false;
 
   /// True after [finalize] or [send].
   bool get finalized => _finalized;
@@ -158,11 +160,12 @@ abstract class DoxHttpBaseRequest {
       if (!persistentConnection) out['connection'] = 'close';
       DoxHttpBaseRequest self = this;
       if (_whole && abortTrigger == null && self is DoxHttpRequest) {
+        _taken = true;
         DoxHttpClientResponse res = await client.send(
           method,
           url,
           headers: out,
-          bodyBytes: length == 0 ? null : self.bodyBytes,
+          bodyBytes: self._hasBody ? self.bodyBytes : null,
           timeout: _timeout,
           followRedirects: _followRedirects,
           maxRedirects: _maxRedirects,
@@ -177,10 +180,16 @@ abstract class DoxHttpBaseRequest {
       // the caller: fail like a body that is too long.
       bool empty = length == 0;
       if (empty) await abort.readBody(body, 0);
-      // dart:io follows redirects only for GET and HEAD
-      bool? follow = _direct || method == 'GET' || method == 'HEAD'
-          ? _followRedirects
-          : false;
+      // dart:io follows redirects only for GET and HEAD. A client that must
+      // not follow counts more than the request: a copy of a request has
+      // `true` also when nobody set it.
+      bool? follow = _followRedirects;
+      if (!_direct) {
+        follow =
+            client.followRedirects &&
+            followRedirects &&
+            (method == 'GET' || method == 'HEAD');
+      }
       DoxHttpClientStreamedResponse res = await client.sendStreamed(
         method,
         url,
@@ -264,7 +273,8 @@ class RequestAbort {
   /// Reads a whole request [body]. It must have [length] bytes when that
   /// is not null.
   Future<Uint8List> readBody(Stream<List<int>> body, int? length) async {
-    BytesBuilder out = BytesBuilder(copy: false);
+    // a copy: the caller may use its buffer again
+    BytesBuilder out = BytesBuilder();
     StreamIterator<List<int>> parts = StreamIterator<List<int>>(body);
     _reading = parts;
     try {
@@ -385,7 +395,8 @@ DoxHttpRequest copyRequest(DoxHttpBaseRequest request, Uint8List bytes) {
     .._followRedirects = request._followRedirects
     .._maxRedirects = request._maxRedirects
     .._direct = request._direct
-    .._whole = request._whole;
+    .._whole = request._whole
+    .._hasBody = request is! DoxHttpRequest || request._hasBody;
 }
 
 /// A request with a body stream of the caller.
@@ -479,13 +490,18 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
   /// The body as bytes.
   Uint8List get bodyBytes => _bodyBytes;
   Uint8List _bodyBytes = Uint8List(0);
+
+  /// Somebody set the body, maybe to an empty one.
+  bool _hasBody = false;
   set bodyBytes(List<int> value) {
     _checkFinalized();
+    _hasBody = true;
     _bodyBytes = value is Uint8List ? value : Uint8List.fromList(value);
   }
 
   /// The encoding of [body]: the `charset` of the `content-type` header,
-  /// or [utf8] when there is none. Setting it changes that `charset`. A
+  /// or [utf8] when there is none. Setting it changes a `charset` that the
+  /// header has, and does not add one. A
   /// `charset` that Dart does not know throws a [FormatException].
   Encoding get encoding {
     String? charset = _charsetOf(headers['content-type']);
@@ -502,7 +518,7 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
     _checkFinalized();
     _encoding = value;
     String? type = headers['content-type'];
-    if (type == null) return;
+    if (type == null || !_hasCharset(type)) return;
     headers['content-type'] = '${_withoutCharset(type)}; charset=${value.name}';
   }
 

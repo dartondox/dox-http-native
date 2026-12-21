@@ -6,7 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'dox_http_client.dart';
-import 'src/client.dart' show RequestAbort, copyRequest;
+import 'src/client.dart' show RequestAbort, copyRequest, runTry, takeRequest;
 
 /// A client that sends a failed request again, like `RetryClient` of
 /// `package:http`. By default it does this for an answer with status 503.
@@ -112,6 +112,7 @@ class DoxHttpRetryClient extends DoxHttpBaseClient {
   Future<DoxHttpClientStreamedResponse> sendRequest(
     DoxHttpBaseRequest request,
   ) async {
+    takeRequest(request);
     RequestAbort abort = RequestAbort(request.abortTrigger, request.url);
     int? length = request.contentLength;
     Uint8List body = await abort.readBody(request.finalize(), length);
@@ -119,7 +120,7 @@ class DoxHttpRetryClient extends DoxHttpBaseClient {
       DoxHttpClientStreamedResponse? res;
       try {
         abort.check();
-        res = await _inner.sendRequest(copyRequest(request, body));
+        res = await runTry(_inner, copyRequest(request, body));
       } on Object catch (error, trace) {
         if (abort.aborted || _isAbort(error)) rethrow;
         if (i == _retries || !await _whenError(error, trace)) rethrow;

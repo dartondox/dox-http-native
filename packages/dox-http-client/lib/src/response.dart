@@ -80,21 +80,25 @@ abstract class DoxHttpClientResponseHead {
   /// the others, the client makes it when you first read it. It has no
   /// body when the body was a stream. Null for an answer that you built
   /// with no `request`.
+  ///
+  /// The client keeps your header map and your bytes, and makes no copy. If
+  /// you change them after the call and before you first read this, the
+  /// request has the changed values.
   DoxHttpBaseRequest? get request {
     String? method = _sentMethod;
     if (_request != null || method == null) return _request;
     Object? body = _sentBody;
+    Map<String, String>? headers = _sentHeaders;
     DoxHttpBaseRequest made = identical(body, _streamed)
-        ? _BodyRequest(method, _sentUrl!, const Stream<List<int>>.empty())
+        ? (_BodyRequest(method, _sentUrl!, const Stream<List<int>>.empty())
+            ..headers.addAll(headers ?? const <String, String>{}))
         : _wholeRequest(
             method,
             _sentUrl!,
-            null,
+            headers,
             body is String ? body : null,
             body is Uint8List ? body : null,
           );
-    Map<String, String>? headers = _sentHeaders;
-    if (headers != null) made.headers.addAll(headers);
     made.finalize();
     return _request = made;
   }
@@ -109,9 +113,9 @@ abstract class DoxHttpClientResponseHead {
     return length == null ? null : int.tryParse(length);
   }
 
-  /// If the answer is a redirect that a client can follow, with the rules
-  /// of `dart:io` and so of package:http: 301, 302, 303, 307 and 308 for
-  /// `GET` and `HEAD`, only 303 for `POST`, and none for other methods.
+  /// If the answer is a redirect that `dart:io` can follow, like in
+  /// package:http: 301, 302, 303, 307 and 308 for `GET` and `HEAD`, only 303
+  /// for `POST`, and none for other methods.
   bool get isRedirect {
     _Built? built = _built;
     if (built != null) return built.isRedirect;
@@ -405,9 +409,13 @@ class DoxHttpClientStreamedResponse extends DoxHttpClientResponseHead {
   /// connection.
   final Stream<Uint8List> body;
 
+  /// For the parts of [body]. Those of a server are new lists. The stream
+  /// of an answer that the caller built may use its buffer again.
+  BytesBuilder _newBuilder() => BytesBuilder(copy: _built != null);
+
   /// Reads the whole [body] as bytes.
   Future<Uint8List> toBytes() async {
-    BytesBuilder bytes = BytesBuilder(copy: false);
+    BytesBuilder bytes = _newBuilder();
     await for (Uint8List part in body) {
       bytes.add(part);
     }

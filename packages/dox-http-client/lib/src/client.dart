@@ -14,6 +14,7 @@ part 'methods.dart';
 part 'multipart.dart';
 part 'request.dart';
 part 'response.dart';
+part 'whole_call.dart';
 
 /// True when the native library is loaded and works. A static is per
 /// isolate, so each isolate checks the library and calls `dox_client_init`

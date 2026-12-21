@@ -32,6 +32,50 @@ class HeaderClient extends DoxHttpBaseClient {
   void close() => inner.close();
 }
 
+/// A wrapper that builds a new request, like the retry client of
+/// package:http does.
+class CopyClient extends DoxHttpBaseClient {
+  CopyClient(this.inner, {this.timeout = const Duration(seconds: 30)});
+
+  final DoxHttpClient inner;
+
+  @override
+  final Duration timeout;
+
+  @override
+  Future<DoxHttpClientStreamedResponse> sendRequest(
+    DoxHttpBaseRequest request,
+  ) {
+    DoxHttpStreamedRequest copy =
+        DoxHttpStreamedRequest(
+            request.method,
+            request.url,
+            abortTrigger: request.abortTrigger,
+          )
+          ..contentLength = request.contentLength
+          ..followRedirects = request.followRedirects
+          ..maxRedirects = request.maxRedirects
+          ..persistentConnection = request.persistentConnection
+          ..timeout = request.timeout
+          ..headers.addAll(request.headers);
+    request.finalize().listen(
+      copy.sink.add,
+      onError: copy.sink.addError,
+      onDone: copy.sink.close,
+      cancelOnError: true,
+    );
+    return inner.sendRequest(copy);
+  }
+}
+
+/// Forwards the request, with a short timeout of its own.
+class ShortClient extends HeaderClient {
+  ShortClient(super.inner);
+
+  @override
+  Duration get timeout => const Duration(milliseconds: 50);
+}
+
 /// Matches a failure of the client.
 Matcher failsWith(DoxHttpFailure failure) {
   return throwsA(
@@ -490,6 +534,150 @@ void main() {
     });
   });
 
+  group('the timeout with a wrapper that copies the request', () {
+    const Duration short = Duration(milliseconds: 200);
+
+    Future<RawServer> stalled(int count) async {
+      RawServer raw = await RawServer.start(<String>[
+        for (int i = 0; i < count; i++) halfAnswer(200),
+      ]);
+      addTearDown(raw.close);
+      return raw;
+    }
+
+    test('is for the whole answer', () async {
+      RawServer raw = await stalled(1);
+      await expectLater(
+        CopyClient(client)
+            .get(raw.url, timeout: short)
+            .timeout(const Duration(seconds: 5)),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      await raw.until(() => raw.open == 0);
+    });
+
+    test('is that of the wrapper when the call gives none', () async {
+      RawServer raw = await stalled(1);
+      await expectLater(
+        CopyClient(
+          client,
+          timeout: short,
+        ).get(raw.url).timeout(const Duration(seconds: 5)),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      await raw.until(() => raw.open == 0);
+      expect(
+        DoxHttpMockClient((DoxHttpRequest _) async => throw '').timeout,
+        client.timeout,
+      );
+    });
+
+    test('is for each try of a retry client', () async {
+      RawServer raw = await stalled(2);
+      DoxHttpClient retry = DoxHttpRetryClient(
+        CopyClient(client, timeout: short),
+        retries: 1,
+        delay: (int count) => short,
+        whenError: (Object error, StackTrace trace) => true,
+      );
+      // the wrapper around it does not stop the second try
+      for (DoxHttpClient one in <DoxHttpClient>[retry, HeaderClient(retry)]) {
+        raw.answers
+          ..clear()
+          ..addAll(<String>[halfAnswer(200), halfAnswer(200)]);
+        raw.requests = 0;
+        await expectLater(
+          one.get(raw.url, timeout: short).timeout(const Duration(seconds: 5)),
+          failsWith(DoxHttpFailure.timeout),
+        );
+        expect(raw.requests, 2);
+        await raw.until(() => raw.open == 0);
+      }
+    });
+
+    test('a late answer or error is dropped', () async {
+      RawServer raw = await stalled(1);
+      Completer<DoxHttpClientStreamedResponse> late =
+          Completer<DoxHttpClientStreamedResponse>();
+      DoxHttpClient fake = DoxHttpMockClient.streaming(
+        (DoxHttpBaseRequest req, Stream<List<int>> body) => late.future,
+      );
+      await expectLater(
+        fake.get(raw.url, timeout: short),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      late.complete(client.sendStreamed('GET', raw.url));
+      await raw.until(() => raw.requests == 1);
+      await raw.until(() => raw.open == 0);
+
+      Completer<DoxHttpClientStreamedResponse> failed =
+          Completer<DoxHttpClientStreamedResponse>();
+      fake = DoxHttpMockClient.streaming(
+        (DoxHttpBaseRequest req, Stream<List<int>> body) => failed.future,
+      );
+      await expectLater(
+        fake.get(raw.url, timeout: short),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      failed.completeError(StateError('late'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+
+    test('a request that is forwarded has that of the inner client', () async {
+      DoxHttpClient slow = DoxHttpMockClient((DoxHttpRequest _) async {
+        await Future<void>.delayed(short);
+        return DoxHttpClientResponse('ok', 200);
+      });
+      // Duration.zero is no timeout
+      expect((await slow.get(base, timeout: Duration.zero)).body, 'ok');
+      RawServer raw = await RawServer.start(<String>[]);
+      addTearDown(raw.close);
+      await expectLater(
+        ShortClient(client)
+            .get(raw.url)
+            .timeout(const Duration(milliseconds: 400)),
+        throwsA(isA<TimeoutException>()),
+      );
+      client.close();
+    });
+  });
+
+  test('a new request does not follow when the client must not', () async {
+    DoxHttpClient stay = DoxHttpClient(followRedirects: false);
+    addTearDown(stay.close);
+    DoxHttpClient wrapper = CopyClient(stay);
+    expect((await wrapper.get(base.resolve('/redirect'))).statusCode, 302);
+    expect(
+      (await stay.send(
+        'GET',
+        base.resolve('/redirect'),
+        followRedirects: true,
+      )).statusCode,
+      200,
+    );
+  });
+
+  test('an empty body is the same through a wrapper', () async {
+    for (String? body in <String?>[null, '']) {
+      Map<String, dynamic> direct = await (await client.send(
+        'DELETE',
+        base,
+        body: body,
+      )).json();
+      expect(direct['length'], body == null ? null : '0');
+      DoxHttpRetryClient retry = DoxHttpRetryClient(client);
+      for (DoxHttpClient one in <DoxHttpClient>[HeaderClient(client), retry]) {
+        Map<String, dynamic> wrapped = await (await one.send(
+          'DELETE',
+          base,
+          body: body,
+        )).json();
+        expect(wrapped['length'], direct['length']);
+        expect(wrapped['type'], direct['type']);
+      }
+    }
+  });
+
   group('abortTrigger', () {
     test('that is complete stops the request before it goes out', () async {
       List<DoxHttpBaseRequest> requests = <DoxHttpBaseRequest>[
@@ -640,6 +828,33 @@ void main() {
       }
     });
 
+    test('encoding changes the content type like package:http', () async {
+      Map<String, String> type(String value) {
+        return <String, String>{'content-type': value};
+      }
+
+      Map<String, String> fields = <String, String>{'a': 'é'};
+      List<List<Map<String, dynamic>>> pairs = <List<Map<String, dynamic>>>[
+        await both('é', encoding: latin1, headers: type('application/json')),
+        await both(<int>[1], encoding: latin1, headers: type('image/png')),
+        await both(
+          fields,
+          encoding: latin1,
+          headers: type('application/x-www-form-urlencoded'),
+        ),
+        await both(<int>[1], encoding: latin1, headers: type('text/plain')),
+        await both(
+          'é',
+          encoding: latin1,
+          headers: type('application/json; charset=utf-8'),
+        ),
+        await both(null, encoding: latin1, headers: type('text/plain')),
+      ];
+      for (List<Map<String, dynamic>> pair in pairs) {
+        expect(pair[1], pair[0]);
+      }
+    });
+
     test('has the errors of package:http', () async {
       await expectLater(client.post(base, body: 5), throwsArgumentError);
       await expectLater(
@@ -766,6 +981,15 @@ void main() {
       expect(req.headers['x-a'], 'a');
       expect((req as DoxHttpRequest).body, 'hé');
       expect(req.finalized, isTrue);
+      Map<String, String> latin = <String, String>{
+        'content-type': 'text/plain; charset=iso-8859-1',
+      };
+      res = await client.post(base, headers: latin, body: 'é');
+      DoxHttpRequest sent = res.request as DoxHttpRequest;
+      expect(sent.bodyBytes, latin1.encode('é'));
+      expect(sent.contentLength, 1);
+      expect(sent.body, 'é');
+      expect(sent.headers, latin);
       DoxHttpClientStreamedResponse streamed = await client.sendStreamed(
         'PUT',
         base,
@@ -1028,6 +1252,28 @@ void main() {
       third.complete();
       await check;
       expect(got.length, 1);
+    });
+
+    test('keeps a body whose source uses its buffer again', () async {
+      Stream<List<int>> body() async* {
+        Uint8List buffer = Uint8List(2);
+        for (int i = 0; i < 6; i += 2) {
+          buffer[0] = 97 + i;
+          buffer[1] = 98 + i;
+          yield buffer;
+        }
+      }
+
+      DoxHttpClient retry = DoxHttpRetryClient(client);
+      Map<String, dynamic> sent = await echo(
+        retry.sendStreamed('PUT', base, body: body()),
+      );
+      expect(text(sent), 'abcdef');
+      DoxHttpClientStreamedResponse res = DoxHttpClientStreamedResponse(
+        body(),
+        200,
+      );
+      expect(utf8.decode(await res.toBytes()), 'abcdef');
     });
 
     test('a body with a wrong length fails', () async {
