@@ -1,0 +1,32 @@
+R1
+small c=1 rust: 10711 req/s  p50 95 us  p99 248 us  peak 12 MB  cpu/req 66.3 us
+small c=1 rustfix: 12412 req/s  p50 75 us  p99 173 us  peak 12 MB  cpu/req 58.4 us
+small c=1 dart: 11862 req/s  p50 81 us  p99 190 us  peak 10 MB  cpu/req 47.8 us
+small c=64 rust: 186909 req/s  p50 283 us  p99 1187 us  peak 24 MB  cpu/req 12.5 us
+small c=64 rustfix: 199510 req/s  p50 256 us  p99 1199 us  peak 17 MB  cpu/req 11.4 us
+small c=64 dart: 286191 req/s  p50 183 us  p99 943 us  peak 25 MB  cpu/req 8.0 us
+small c=512 rust: 255074 req/s  p50 1833 us  p99 3862 us  peak 62 MB  cpu/req 9.6 us
+small c=512 rustfix: 337831 req/s  p50 1369 us  p99 2961 us  peak 64 MB  cpu/req 7.3 us
+small c=512 dart: 356891 req/s  p50 1347 us  p99 3996 us  peak 49 MB  cpu/req 6.9 us
+64k c=64 rust: 44965 req/s  p50 1110 us  p99 3972 us  peak 66 MB  cpu/req 53.8 us
+64k c=64 rustfix: 55631 req/s  p50 1009 us  p99 3124 us  peak 70 MB  cpu/req 43.5 us
+64k c=64 dart: 121612 req/s  p50 499 us  p99 1570 us  peak 48 MB  cpu/req 19.1 us
+1m c=16 rust: 3076 req/s  p50 4639 us  p99 12277 us  peak 211 MB  cpu/req 701.4 us
+1m c=16 rustfix: 2990 req/s  p50 4749 us  p99 13034 us  peak 205 MB  cpu/req 732.7 us
+1m c=16 dart: 4328 req/s  p50 2965 us  p99 11305 us  peak 181 MB  cpu/req 466.0 us
+R2
+small c=1 dart: 16281 req/s  p50 58 us  p99 133 us  peak 11 MB  cpu/req 35.5 us
+small c=1 rustfix: 16714 req/s  p50 57 us  p99 126 us  peak 12 MB  cpu/req 45.5 us
+small c=1 rust: 16381 req/s  p50 59 us  p99 138 us  peak 12 MB  cpu/req 47.5 us
+small c=64 dart: 325695 req/s  p50 177 us  p99 679 us  peak 25 MB  cpu/req 7.3 us
+small c=64 rustfix: 241051 req/s  p50 234 us  p99 793 us  peak 23 MB  cpu/req 10.0 us
+small c=64 rust: 160330 req/s  p50 299 us  p99 1859 us  peak 23 MB  cpu/req 13.2 us
+small c=512 dart: 297873 req/s  p50 1464 us  p99 6135 us  peak 48 MB  cpu/req 8.0 us
+small c=512 rustfix: 315681 req/s  p50 1465 us  p99 3151 us  peak 40 MB  cpu/req 7.7 us
+small c=512 rust: 246211 req/s  p50 1827 us  p99 4723 us  peak 62 MB  cpu/req 9.9 us
+64k c=64 dart: 111137 req/s  p50 529 us  p99 1716 us  peak 46 MB  cpu/req 21.1 us
+64k c=64 rustfix: 59140 req/s  p50 902 us  p99 4464 us  peak 48 MB  cpu/req 40.3 us
+64k c=64 rust: 29289 req/s  p50 1576 us  p99 8740 us  peak 64 MB  cpu/req 73.2 us
+1m c=16 dart: 2229 req/s  p50 6044 us  p99 22485 us  peak 173 MB  cpu/req 790.9 us
+1m c=16 rustfix: 2375 req/s  p50 5682 us  p99 16282 us  peak 204 MB  cpu/req 932.5 us
+1m c=16 rust: 2507 req/s  p50 5502 us  p99 15923 us  peak 220 MB  cpu/req 878.9 us

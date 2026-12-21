@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import 'addresses.dart';
 import 'bindings.dart';
 
+part 'dart_engine.dart';
 part 'methods.dart';
 part 'multipart.dart';
 part 'request.dart';
@@ -618,6 +619,10 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     String? trustedCertificates,
     Future<List<InternetAddress>> Function(String host)? lookup,
   }) : _lookup = lookup ?? InternetAddress.lookup {
+    if (_mode == 'dart') {
+      _engine = _DartEngine(this);
+      return;
+    }
     _ensureAvailable();
     Uint8List ca = utf8.encode(trustedCertificates ?? '');
     Pointer<Uint8> caPtr = doxClientAlloc(ca.length);
@@ -653,6 +658,11 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     _sizeOut(_outSize);
     _sizeIn(_inSize);
   }
+
+  /// prototype switch: rust, rustfix (redirect check fix) or dart
+  static final String _mode = Platform.environment['DOX_ENGINE'] ?? 'rust';
+  static final bool _statusFirst = _mode != 'rust';
+  _DartEngine? _engine;
 
   /// The timeout of a request that gives none.
   final Duration timeout;
@@ -1181,6 +1191,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     int hop,
     int maxRedirects,
   ) {
+    if (_statusFirst && !_redirects.contains(res.statusCode)) return null;
     String? location = res.header('location');
     if (location == null ||
         location.isEmpty ||
@@ -1365,6 +1376,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   void close() {
     if (_closed) return;
     _closed = true;
+    if (_engine != null) return _engine!.close();
     _finalizer.detach(this);
     _ports.detach(this);
     _busy.remove(this);
@@ -1640,6 +1652,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       // Rust needs all of it, not what a lookup left.
       if (pending.uploadWait != 0) timeoutMs = _ceilMs(pending.uploadWait);
     }
+    if (_engine != null) return _engine!.submit(pending as _WholePending);
     InternetAddress address = pending.addresses[pending.index];
     Uint8List request = pending.request;
     // the server name, to check the certificate against
