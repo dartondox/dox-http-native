@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fixed: when the server stopped, clients that had just connected could lose their request. Now the server accepts these clients and answers them before it stops. A graceful stop can take approximately 0.1 seconds longer.
+
 ## 3.2.12
 
 - Changed: `headers.value()` gives the first value of a header that came on two lines. Before, it threw an `HttpException`, like `dart:io`. Thus a client could cause a `500` in Dox, for example with two `Content-Type`, `Accept-Language` or `X-Forwarded-For` lines. `headers[name]` gives all values. dox_http_server has the same change.
