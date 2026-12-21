@@ -10,8 +10,10 @@ import 'dart:typed_data';
 import 'addresses.dart';
 import 'bindings.dart';
 
+part 'methods.dart';
 part 'multipart.dart';
 part 'request.dart';
+part 'response.dart';
 
 /// True when the native library is loaded and works. A static is per
 /// isolate, so each isolate checks the library and calls `dox_client_init`
@@ -108,145 +110,44 @@ class DoxHttpClientException implements IOException {
   String toString() => 'DoxHttpClientException: ${failure.name}, url = $url';
 }
 
-/// The status and the headers of an answer. The body is in the subclasses.
-abstract class DoxHttpClientResponseHead {
-  DoxHttpClientResponseHead._(this.url, this.statusCode, this._lines);
-
-  /// The URL that gave this answer. After a redirect, it is not the URL
-  /// of the request.
-  final Uri url;
+/// An answer of [DoxHttpClient.read] or `readBytes` with a status of 400
+/// or more. Like package:http, only those two methods throw for a status.
+///
+/// Its [failure] is [DoxHttpFailure.badResponse], and [statusCode] is what
+/// the server sent.
+class DoxHttpStatusException extends DoxHttpClientException {
+  DoxHttpStatusException(Uri url, this.statusCode, [this.reasonPhrase])
+    : super(DoxHttpFailure.badResponse, url);
 
   final int statusCode;
 
-  /// The header lines from Rust: `name:value\n`, names in lower case.
-  final Uint8List _lines;
+  /// The reason phrase of the answer, or null.
+  final String? reasonPhrase;
 
-  /// The headers. The names are in lower case. A header that comes more
-  /// than once has its values joined with `, `.
-  late final Map<String, String> headers = _parseHeaders();
-
-  /// The reason phrase of the status line, like `OK` or `Not Found`. Null
-  /// when the server sent none. An HTTP/2 answer has none.
-  late final String? reasonPhrase = _reason();
-
-  String? _reason() {
-    // Rust gives it as a first line with no name: `:OK\n`
-    if (_lines.isEmpty || _lines[0] != 0x3a) return null;
-    int end = _lines.indexOf(0x0a);
-    return latin1.decode(_lines.sublist(1, end < 0 ? _lines.length : end));
+  @override
+  String toString() {
+    String reason = reasonPhrase == null ? '' : ': $reasonPhrase';
+    return 'DoxHttpStatusException: Request to $url failed with status '
+        '$statusCode$reason.';
   }
-
-  /// One header, or null. [name] may be in any case.
-  String? header(String name) => headers[name.toLowerCase()];
-
-  Map<String, String> _parseHeaders() {
-    Map<String, String> map = <String, String>{};
-    for (String line in latin1.decode(_lines).split('\n')) {
-      int colon = line.indexOf(':');
-      if (colon <= 0) continue;
-      String name = line.substring(0, colon);
-      String value = line.substring(colon + 1).trim();
-      String? old = map[name];
-      map[name] = old == null ? value : '$old, $value';
-    }
-    return Map<String, String>.unmodifiable(map);
-  }
-}
-
-/// Bytes to JSON in one pass, with no `String` of the whole body between.
-final Converter<List<int>, Object?> _utf8Json = const Utf8Decoder().fuse(
-  const JsonDecoder(),
-);
-
-/// The answer to a request of a [DoxHttpClient].
-class DoxHttpClientResponse extends DoxHttpClientResponseHead {
-  DoxHttpClientResponse._(
-    super.url,
-    super.statusCode,
-    super.lines,
-    this.bodyBytes,
-  ) : super._();
-
-  /// Reads the whole body of [response] and gives the answer with it, like
-  /// `Response.fromStream` of `package:http`.
-  static Future<DoxHttpClientResponse> fromStream(
-    DoxHttpClientStreamedResponse response,
-  ) async {
-    BytesBuilder bytes = BytesBuilder(copy: false);
-    await for (Uint8List part in response.body) {
-      bytes.add(part);
-    }
-    return DoxHttpClientResponse._(
-      response.url,
-      response.statusCode,
-      response._lines,
-      bytes.takeBytes(),
-    );
-  }
-
-  /// The body as bytes.
-  final Uint8List bodyBytes;
-
-  /// The body as text (UTF-8).
-  late final String body = utf8.decode(bodyBytes, allowMalformed: true);
-
-  /// The body as a JSON object.
-  ///
-  /// The future fails with a [FormatException] when the body is not
-  /// correct UTF-8 or JSON, or is JSON but not an object (for example a
-  /// list).
-  // ponytail: decodes on this isolate; the Future leaves room to move big
-  // bodies to another isolate later without an API change.
-  Future<Map<String, dynamic>> json() async {
-    Object? value = _utf8Json.convert(bodyBytes);
-    if (value is Map<String, dynamic>) return value;
-    throw FormatException(
-      'The body is not a JSON object: ${value.runtimeType}',
-    );
-  }
-
-  /// The body as a [T], made by [fromJson] from the JSON object.
-  ///
-  /// ```dart
-  /// UserInfo user = await res.jsonAs(UserInfo.fromJson);
-  /// ```
-  ///
-  /// It fails like [json], and with each error that [fromJson] throws.
-  Future<T> jsonAs<T>(T Function(Map<String, dynamic>) fromJson) async {
-    return fromJson(await json());
-  }
-}
-
-/// The answer to a request of [DoxHttpClient.sendStreamed]. The future of
-/// the request completes with it when the head of the answer is there. The
-/// body comes later, in [body].
-class DoxHttpClientStreamedResponse extends DoxHttpClientResponseHead {
-  DoxHttpClientStreamedResponse._(
-    super.url,
-    super.statusCode,
-    super.lines,
-    this.body,
-  ) : super._();
-
-  /// The body as it comes. A stream with one subscription.
-  ///
-  /// You must listen to it or cancel it. A body that nobody uses keeps its
-  /// connection open. The client reads at most about 512 KiB ahead: when the
-  /// listener pauses, the client stops to read the connection.
-  ///
-  /// A failure after the head (the connection closes, a chunk or the gzip
-  /// data is not correct, the body is over `maxResponseSize`) is an error
-  /// event with a [DoxHttpClientException]. Then the stream closes. When the
-  /// subscription is canceled before the end, the client closes the
-  /// connection.
-  final Stream<Uint8List> body;
 }
 
 /// A request that waits for its answer.
 abstract class _Pending {
-  _Pending(this.url, this.request, this.flags, this.deadline);
+  _Pending(
+    this.url,
+    this.method,
+    this.headers,
+    this.request,
+    this.flags,
+    this.deadline,
+  );
 
   final Uri url;
+
+  /// What the caller sent, for the `request` of the answer.
+  final String method;
+  final Map<String, String>? headers;
 
   /// The HTTP request: head and body.
   final Uint8List request;
@@ -288,7 +189,18 @@ abstract class _Pending {
 
 /// A request with the whole answer in one record.
 class _WholePending extends _Pending {
-  _WholePending(super.url, super.request, super.flags, super.deadline);
+  _WholePending(
+    super.url,
+    super.method,
+    super.headers,
+    super.request,
+    super.flags,
+    super.deadline,
+    this.body,
+  );
+
+  /// The body of the caller: a `String`, bytes or null.
+  final Object? body;
 
   final Completer<DoxHttpClientResponse> completer =
       Completer<DoxHttpClientResponse>();
@@ -305,6 +217,8 @@ class _StreamPending extends _Pending {
   _StreamPending(
     this.client,
     super.url,
+    super.method,
+    super.headers,
     super.request,
     super.flags,
     super.deadline,
@@ -383,7 +297,10 @@ class _StreamPending extends _Pending {
   void onHead(int status, Uint8List lines) {
     gotHead = true;
     Stream<Uint8List> body = controller.stream;
-    head.complete(DoxHttpClientStreamedResponse._(url, status, lines, body));
+    head.complete(
+      DoxHttpClientStreamedResponse._(url, status, lines, body)
+        .._setSent(url, method, headers, upload == null ? null : _streamed),
+    );
     // the server answered before it had the whole request
     if (upload != null && !uploadOver) _abortUpload();
   }
@@ -619,7 +536,7 @@ typedef DoxHttpRequestHeaders = Map<String, String>? Function(
 ///
 /// It speaks HTTP/1.1, and HTTP/2 over `https://` when the server has it.
 /// It follows redirects and decodes a gzip or brotli answer body.
-class DoxHttpClient implements Finalizable {
+class DoxHttpClient with DoxHttpMethods implements Finalizable {
   /// Called after each request of [send] (and `get`, `post` and the
   /// others) and of [sendStreamed] of every client, with the method, the
   /// url, the request headers, the answer and the time, eg. for a debug
@@ -896,101 +813,11 @@ class DoxHttpClient implements Finalizable {
   /// name. A host with no IPv6 route then does not wait for the race again.
   final Map<String, _Preferred> _preferred = <String, _Preferred>{};
 
-  /// Sends a GET request.
-  Future<DoxHttpClientResponse> get(
-    Uri url, {
-    Map<String, String>? headers,
-    Duration? timeout,
-  }) {
-    return send('GET', url, headers: headers, timeout: timeout);
-  }
-
-  /// Sends a HEAD request. The answer has no body.
-  Future<DoxHttpClientResponse> head(
-    Uri url, {
-    Map<String, String>? headers,
-    Duration? timeout,
-  }) {
-    return send('HEAD', url, headers: headers, timeout: timeout);
-  }
-
-  /// Sends a POST request with [body] (text, sent as UTF-8) or
-  /// [bodyBytes].
-  Future<DoxHttpClientResponse> post(
-    Uri url, {
-    Map<String, String>? headers,
-    String? body,
-    Uint8List? bodyBytes,
-    Duration? timeout,
-  }) {
-    return send(
-      'POST',
-      url,
-      headers: headers,
-      body: body,
-      bodyBytes: bodyBytes,
-      timeout: timeout,
-    );
-  }
-
-  /// Sends a PUT request with [body] (text, sent as UTF-8) or [bodyBytes].
-  Future<DoxHttpClientResponse> put(
-    Uri url, {
-    Map<String, String>? headers,
-    String? body,
-    Uint8List? bodyBytes,
-    Duration? timeout,
-  }) {
-    return send(
-      'PUT',
-      url,
-      headers: headers,
-      body: body,
-      bodyBytes: bodyBytes,
-      timeout: timeout,
-    );
-  }
-
-  /// Sends a PATCH request with [body] (text, sent as UTF-8) or
-  /// [bodyBytes].
-  Future<DoxHttpClientResponse> patch(
-    Uri url, {
-    Map<String, String>? headers,
-    String? body,
-    Uint8List? bodyBytes,
-    Duration? timeout,
-  }) {
-    return send(
-      'PATCH',
-      url,
-      headers: headers,
-      body: body,
-      bodyBytes: bodyBytes,
-      timeout: timeout,
-    );
-  }
-
-  /// Sends a DELETE request.
-  Future<DoxHttpClientResponse> delete(
-    Uri url, {
-    Map<String, String>? headers,
-    String? body,
-    Uint8List? bodyBytes,
-    Duration? timeout,
-  }) {
-    return send(
-      'DELETE',
-      url,
-      headers: headers,
-      body: body,
-      bodyBytes: bodyBytes,
-      timeout: timeout,
-    );
-  }
-
   /// Sends a request with any [method], like `OPTIONS`.
   ///
-  /// The body is [body] (text, sent as UTF-8) or [bodyBytes], not both.
+  /// The body is [body] (text) or [bodyBytes], not both. The text goes out
+  /// as UTF-8, or as Latin-1 when the `content-type` header names that
+  /// charset.
   /// The client sets `host`, `content-length` and `accept-encoding`. A
   /// request with its own `accept-encoding` header or with a `range`
   /// header gets the body as the server sent it. [timeout] is for this
@@ -1000,6 +827,7 @@ class DoxHttpClient implements Finalizable {
   ///
   /// The future fails with a [DoxHttpClientException] when no answer
   /// comes.
+  @override
   Future<DoxHttpClientResponse> send(
     String method,
     Uri url, {
@@ -1041,6 +869,18 @@ class DoxHttpClient implements Finalizable {
       followRedirects,
       maxRedirects,
     );
+  }
+
+  /// Sends a request object and gives the answer when its head is there.
+  /// It is the same as `request.send(client: this)`, and like `send` of a
+  /// `Client` of package:http. Read the answer body or cancel it.
+  ///
+  /// `followRedirects`, `maxRedirects` and `timeout` that the request does
+  /// not set are those of this client.
+  Future<DoxHttpClientStreamedResponse> sendRequest(
+    DoxHttpBaseRequest request,
+  ) {
+    return request._sendWith(this);
   }
 
   static Future<R> _told<R extends DoxHttpClientResponseHead>(
@@ -1240,10 +1080,14 @@ class DoxHttpClient implements Finalizable {
     int deadline,
     int maxRedirects,
   ) async {
-    DoxHttpClientResponse res = await first;
+    DoxHttpClientResponse start = await first;
+    DoxHttpClientResponse res = start;
     for (int hop = 0; ; hop++) {
       _Hop? next = _hop(res, method, headers, hop, maxRedirects);
-      if (next == null) return res;
+      if (next == null) {
+        if (hop > 0) res._copyRequest(start);
+        return res;
+      }
       method = next.method;
       headers = next.headers;
       if (next.toGet) {
@@ -1263,7 +1107,8 @@ class DoxHttpClient implements Finalizable {
     Future<void>? abort,
     int maxRedirects,
   ) async {
-    DoxHttpClientStreamedResponse res = await first;
+    DoxHttpClientStreamedResponse start = await first;
+    DoxHttpClientStreamedResponse res = start;
     for (int hop = 0; ; hop++) {
       _Hop? next;
       try {
@@ -1272,7 +1117,10 @@ class DoxHttpClient implements Finalizable {
         unawaited(_discard(res, deadline));
         rethrow;
       }
-      if (next == null) return res;
+      if (next == null) {
+        if (hop > 0) res._copyRequest(start);
+        return res;
+      }
       method = next.method;
       headers = next.headers;
       await _discard(res, deadline);
@@ -1415,7 +1263,15 @@ class DoxHttpClient implements Finalizable {
     if (request.length > _maxRequest) {
       throw ArgumentError('the request is too big (over 2 GiB)');
     }
-    _WholePending pending = _WholePending(url, request, flags, deadline);
+    _WholePending pending = _WholePending(
+      url,
+      method,
+      headers,
+      request,
+      flags,
+      deadline,
+      body ?? bodyBytes,
+    );
     _start(pending);
     return pending.completer.future;
   }
@@ -1472,6 +1328,8 @@ class DoxHttpClient implements Finalizable {
     _StreamPending pending = _StreamPending(
       this,
       url,
+      method,
+      headers,
       request,
       flags,
       deadline,
@@ -1623,7 +1481,7 @@ class DoxHttpClient implements Finalizable {
     if (url.hasQuery) target = '$target?${url.query}';
     StringBuffer head = StringBuffer('$method $target HTTP/1.1\r\n');
     bool hasHost = false;
-    bool hasType = false;
+    String? type;
     if (headers != null) {
       for (MapEntry<String, String> header in headers.entries) {
         String name = header.key.toLowerCase();
@@ -1638,7 +1496,7 @@ class DoxHttpClient implements Finalizable {
           );
         }
         if (name == 'host') hasHost = true;
-        if (name == 'content-type') hasType = true;
+        if (name == 'content-type') type = header.value;
         head.write('$name: ${header.value}\r\n');
       }
     }
@@ -1651,8 +1509,10 @@ class DoxHttpClient implements Finalizable {
     if (coded) head.write('accept-encoding: gzip, br\r\n');
     Uint8List? payload = bodyBytes;
     if (body != null) {
-      payload = utf8.encode(body);
-      if (!hasType) head.write('content-type: text/plain; charset=utf-8\r\n');
+      payload = _encodeText(body, type);
+      if (type == null) {
+        head.write('content-type: text/plain; charset=utf-8\r\n');
+      }
     }
     if (stream) {
       // the body goes in later records
@@ -1913,6 +1773,11 @@ class DoxHttpClient implements Finalizable {
               status,
               Uint8List.sublistView(copy, 0, lines),
               Uint8List.sublistView(copy, lines),
+            ).._setSent(
+              pending.url,
+              pending.method,
+              pending.headers,
+              pending.body,
             ),
           );
         } else {

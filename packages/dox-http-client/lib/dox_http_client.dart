@@ -2,6 +2,7 @@
 /// answers through dart:ffi, on the thread of the isolate.
 library;
 
+export 'src/base_client.dart';
 export 'src/client.dart'
     show
         DoxHttpClient,
@@ -12,6 +13,7 @@ export 'src/client.dart'
         DoxHttpFailure,
         DoxHttpRequestHeaders,
         DoxHttpRequestListener,
+        DoxHttpStatusException,
         DoxHttpBaseRequest,
         DoxHttpRequest,
         DoxHttpStreamedRequest,
