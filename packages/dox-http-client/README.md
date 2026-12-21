@@ -357,7 +357,16 @@ If you make a new request in `sendRequest`, these rules apply:
 
 - The new request is a request object. For example, a `POST` does not follow redirects.
 - `maxRedirects` of the request that you get is 5 when the call gives no value. If you copy it, it replaces the value of the inner client. Set the value that you want.
-- The timeout of `get`, `post` and `send` is for the full answer. If the call gives no timeout, it is `timeout` of the wrapper, which is 30 seconds. The wrapper does not know the timeout of the inner client. To use that value, override `timeout`:
+- Copy `timeout` and `abortTrigger` to the new request. When the call gets a timeout, `abortTrigger` completes. Then the inner client stops the new request and closes its connection.
+
+The timeout of `get`, `post`, `send` and the others has these rules:
+
+- A `timeout` that you give to the call is for the full call. This includes all requests of the wrapper and the full answer.
+- If you give no `timeout`, the limit is `timeout` of the wrapper. The default is 30 seconds.
+- That default limit is off while the inner client does the request of the call, because the inner client has its own timeout. Then the limit starts again.
+- `sendStreamed` and request objects give their timeout to `sendRequest`. The client that sends the request must obey it.
+
+If the wrapper makes new requests and the inner client has a longer timeout, override `timeout`:
 
 ```dart
 @override
@@ -379,7 +388,8 @@ final DoxHttpClient client = DoxHttpRetryClient(DoxHttpClient());
 - `when` and `whenError` select the answers and the errors that cause a new try. By default, an error does not cause a new try.
 - `delay` and `retryDelay` give the time before a new try. `DoxHttpRetryClient.withDelays` gets a list of times.
 - `onRetry` runs before each new try.
-- The timeout is for one try.
+- The timeout is for one try. If you wrap the retry client and give a `timeout` to a call of the wrapper, that timeout stops all tries.
+- While the client reads a streamed request body, the timeout is for the wait for each part.
 - The client reads the whole request body into memory before the first try.
 - An abort stops the tries.
 

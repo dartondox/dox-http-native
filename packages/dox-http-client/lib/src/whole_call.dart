@@ -1,15 +1,26 @@
 part of 'client.dart';
 
-/// One call of `send` of a client that wraps another one: it sends the
-/// request and reads the whole answer, in the timeout of the call.
+/// One call of `send` (and of `get`, `post` and the others) of a client
+/// that wraps another one: it sends the request, reads the whole answer and
+/// has the timeout.
 ///
-/// The timeout does nothing when a [DoxHttpClient] or a retry client took
-/// the request itself: that one has the timeout of the call then. It is for
-/// a wrapper that sends a new request instead, and for a fake.
+/// - A timeout that the call gives is for all of the call. Nothing stops
+///   its timer.
+/// - The default timeout is for the time in which the wrapper itself works.
+///   Its timer is off only while a [DoxHttpClient] or a retry client works
+///   on the request of the call, because that one has its own timeout. Then
+///   the timer starts again from the beginning.
 class _WholeCall {
-  _WholeCall(this._request, this._limit);
+  _WholeCall(this._request, Duration byDefault)
+    : _given = _request._timeout != null,
+      _limit = _request._timeout ?? byDefault {
+    _request._call = this;
+  }
 
   final DoxHttpBaseRequest _request;
+
+  /// The call gave the timeout.
+  final bool _given;
   final Duration _limit;
   final Completer<DoxHttpClientResponse> _done =
       Completer<DoxHttpClientResponse>();
@@ -19,9 +30,24 @@ class _WholeCall {
   late final BytesBuilder _bytes;
 
   Future<DoxHttpClientResponse> run(DoxHttpClient client) {
-    if (_limit > Duration.zero) _timer = Timer(_limit, _onTimeout);
+    _startTimer();
     unawaited(_start(client));
     return _done.future;
+  }
+
+  void _startTimer() {
+    if (_limit <= Duration.zero || _done.isCompleted) return;
+    _timer = Timer(_limit, _onTimeout);
+  }
+
+  /// A client with its own timeout starts to work on the request.
+  void pause() {
+    if (!_given) _timer?.cancel();
+  }
+
+  /// That client is done.
+  void resume() {
+    if (!_given) _startTimer();
   }
 
   Future<void> _start(DoxHttpClient client) async {
@@ -55,32 +81,35 @@ class _WholeCall {
   }
 
   void _onTimeout() {
-    if (_request._taken) return;
     _fail(
       DoxHttpClientException(DoxHttpFailure.timeout, _request.url),
       StackTrace.current,
     );
-    // this closes the connection
+    // Both close the connection: the first one after the head, the second
+    // one also before it, for a request with this `abortTrigger`.
     _sub?.cancel().ignore();
+    Completer<void>? stop = _request._stop;
+    if (stop != null && !stop.isCompleted) stop.complete();
   }
 }
 
 /// Sends [request], made by [sendCall], with [client] and gives the whole
-/// answer. [timeout] is for a request with none. Not exported.
+/// answer. [timeout] is for a call that gave none. Not exported.
 Future<DoxHttpClientResponse> runWhole(
   DoxHttpClient client,
   DoxHttpBaseRequest request,
   Duration timeout,
 ) {
-  return _WholeCall(request, request._timeout ?? timeout).run(client);
+  return _WholeCall(request, timeout).run(client);
 }
 
-/// Like [runWhole], for one try of a retry client. Not exported.
+/// Sends [request] for one try of a retry client. A request of [sendCall]
+/// has its timeout for this try. Not exported.
 Future<DoxHttpClientStreamedResponse> runTry(
   DoxHttpClient client,
   DoxHttpBaseRequest request,
 ) async {
-  if (!request._whole) return client.sendRequest(request);
+  if (request._stop == null) return client.sendRequest(request);
   DoxHttpClientResponse res = await runWhole(client, request, client.timeout);
   return DoxHttpClientStreamedResponse._withHead(
     res,
@@ -88,7 +117,9 @@ Future<DoxHttpClientStreamedResponse> runTry(
   );
 }
 
-/// Says that the caller has the timeout of [request] now. Not exported.
-void takeRequest(DoxHttpBaseRequest request) {
-  request._taken = true;
-}
+/// The caller works on [request] now, with its own timeout, until
+/// [endWork]. Not exported.
+void startWork(DoxHttpBaseRequest request) => request._call?.pause();
+
+/// See [startWork]. Not exported.
+void endWork(DoxHttpBaseRequest request) => request._call?.resume();

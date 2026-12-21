@@ -68,6 +68,38 @@ class CopyClient extends DoxHttpBaseClient {
   }
 }
 
+/// Sends a new request when the first one gets a 401, and can hang after
+/// the first answer.
+class RefreshClient extends DoxHttpBaseClient {
+  RefreshClient(
+    this.inner, {
+    this.timeout = const Duration(seconds: 30),
+    this.hang = false,
+  });
+
+  final DoxHttpClient inner;
+  final bool hang;
+
+  @override
+  final Duration timeout;
+
+  @override
+  Future<DoxHttpClientStreamedResponse> sendRequest(
+    DoxHttpBaseRequest request,
+  ) async {
+    DoxHttpClientStreamedResponse res = await inner.sendRequest(request);
+    if (hang) await Completer<void>().future;
+    if (res.statusCode != 401) return res;
+    await res.body.drain<void>();
+    DoxHttpRequest again = DoxHttpRequest(
+      request.method,
+      request.url,
+      abortTrigger: request.abortTrigger,
+    )..headers.addAll(request.headers);
+    return inner.sendRequest(again);
+  }
+}
+
 /// Forwards the request, with a short timeout of its own.
 class ShortClient extends HeaderClient {
   ShortClient(super.inner);
@@ -580,19 +612,144 @@ void main() {
         delay: (int count) => short,
         whenError: (Object error, StackTrace trace) => true,
       );
-      // the wrapper around it does not stop the second try
-      for (DoxHttpClient one in <DoxHttpClient>[retry, HeaderClient(retry)]) {
+      // a default timeout of a wrapper around it does not stop the second
+      // try, but a timeout of a call of that wrapper does
+      List<(DoxHttpClient, Duration?, int)> cases =
+          <(DoxHttpClient, Duration?, int)>[
+            (retry, short, 2),
+            (retry, null, 2),
+            (HeaderClient(retry), null, 2),
+            (ShortClient(retry), null, 2),
+            (HeaderClient(retry), short, 1),
+          ];
+      for ((DoxHttpClient, Duration?, int) one in cases) {
         raw.answers
           ..clear()
           ..addAll(<String>[halfAnswer(200), halfAnswer(200)]);
         raw.requests = 0;
         await expectLater(
-          one.get(raw.url, timeout: short).timeout(const Duration(seconds: 5)),
+          one.$1
+              .get(raw.url, timeout: one.$2)
+              .timeout(const Duration(seconds: 5)),
           failsWith(DoxHttpFailure.timeout),
         );
-        expect(raw.requests, 2);
+        await Future<void>.delayed(short * 2);
+        expect(raw.requests, one.$3);
         await raw.until(() => raw.open == 0);
       }
+    });
+
+    test('is for all requests of a wrapper', () async {
+      const String denied = 'HTTP/1.1 401 X\r\ncontent-length: 0\r\n\r\n';
+      // no timeout of its own, so only the call can stop a request
+      DoxHttpClient open = DoxHttpClient(timeout: Duration.zero);
+      addTearDown(open.close);
+      for (Duration? explicit in <Duration?>[short, null]) {
+        // null: the timeout of the wrapper
+        for (String second in <String>['', halfAnswer(200)]) {
+          for (bool retried in <bool>[false, true]) {
+            RawServer raw = await RawServer.start(<String>[
+              denied,
+              second,
+              denied,
+              second,
+            ]);
+            addTearDown(raw.close);
+            DoxHttpClient one = RefreshClient(open, timeout: short);
+            if (retried) {
+              one = DoxHttpRetryClient(
+                one,
+                retries: 1,
+                delay: (int count) => Duration.zero,
+                whenError: (Object error, StackTrace trace) => true,
+              );
+            }
+            await expectLater(
+              one
+                  .get(raw.url, timeout: explicit)
+                  .timeout(const Duration(seconds: 3)),
+              failsWith(DoxHttpFailure.timeout),
+              reason: '$explicit "$second" $retried',
+            );
+            expect(raw.requests, retried ? 4 : 2);
+            await raw.until(() => raw.open == 0);
+          }
+        }
+        await expectLater(
+          RefreshClient(client, timeout: short, hang: true)
+              .get(base.resolve('/a'), timeout: explicit)
+              .timeout(const Duration(seconds: 3)),
+          failsWith(DoxHttpFailure.timeout),
+        );
+      }
+    });
+
+    test('gives the connection back before the head', () async {
+      DoxHttpClient one = DoxHttpClient(
+        timeout: Duration.zero,
+        maxConnectionsPerHost: 1,
+      );
+      addTearDown(one.close);
+      RawServer raw = await RawServer.start(<String>['']);
+      addTearDown(raw.close);
+      await expectLater(
+        CopyClient(one, timeout: short).get(raw.url),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      await raw.until(() => raw.open == 0);
+      raw.answers.add('HTTP/1.1 200 X\r\ncontent-length: 2\r\n\r\nok');
+      expect(
+        (await one.get(raw.url, timeout: const Duration(seconds: 3))).body,
+        'ok',
+      );
+    });
+
+    test('does not send a request after it', () async {
+      Completer<void> token = Completer<void>();
+      DoxHttpClient late = DoxHttpMockClient.streaming((
+        DoxHttpBaseRequest req,
+        Stream<List<int>> body,
+      ) async {
+        await token.future;
+        return DoxHttpRequest(
+          req.method,
+          req.url,
+          abortTrigger: req.abortTrigger,
+        ).send(client: client);
+      });
+      await expectLater(
+        late.get(base, timeout: short),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      token.complete();
+      await Future<void>.delayed(short);
+      expect(got, isEmpty);
+    });
+
+    test('of an upload that stalls, in a retry client', () async {
+      DoxHttpClient quick = DoxHttpClient(timeout: short);
+      addTearDown(quick.close);
+      StreamController<List<int>> body = StreamController<List<int>>();
+      Future<void> check = expectLater(
+        DoxHttpRetryClient(quick)
+            .sendStreamed('PUT', base, body: body.stream)
+            .timeout(const Duration(seconds: 3)),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      // each part starts it again
+      for (int i = 0; i < 4; i++) {
+        body.add(<int>[i]);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      await check;
+      await body.close().timeout(const Duration(seconds: 2));
+      DoxHttpStreamedRequest empty = DoxHttpStreamedRequest('PUT', base)
+        ..contentLength = 0;
+      await expectLater(
+        empty.send(client: quick).timeout(const Duration(seconds: 3)),
+        failsWith(DoxHttpFailure.timeout),
+      );
+      expect(got, isEmpty);
     });
 
     test('a late answer or error is dropped', () async {
@@ -655,6 +812,37 @@ void main() {
       )).statusCode,
       200,
     );
+  });
+
+  test('a call with a body stream never follows', () async {
+    Uri url = base.resolve('/temporary');
+    List<DoxHttpClient> clients = <DoxHttpClient>[
+      client,
+      HeaderClient(client),
+      DoxHttpRetryClient(client),
+      HeaderClient(DoxHttpRetryClient(client)),
+    ];
+    for (DoxHttpClient one in clients) {
+      for (int? length in <int?>[0, null]) {
+        DoxHttpClientStreamedResponse res = await one.sendStreamed(
+          'PUT',
+          url,
+          body: const Stream<List<int>>.empty(),
+          contentLength: length,
+        );
+        expect(res.statusCode, 307, reason: '${one.runtimeType} $length');
+        await res.body.drain<void>();
+      }
+      Map<String, dynamic> sent = await echo(
+        one.sendStreamed(
+          'DELETE',
+          base,
+          body: const Stream<List<int>>.empty(),
+          contentLength: 0,
+        ),
+      );
+      expect(sent['length'], '0', reason: '${one.runtimeType}');
+    }
   });
 
   test('an empty body is the same through a wrapper', () async {

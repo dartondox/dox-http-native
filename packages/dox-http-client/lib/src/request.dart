@@ -92,13 +92,17 @@ abstract class DoxHttpBaseRequest {
   /// methods, not those of a request object.
   bool _direct = false;
 
-  /// Made by `send` of such a client: a [DoxHttpClient] sends it with its
-  /// own `send`, so the timeout, the redirects and the sending again are
-  /// those of a direct call.
-  bool _whole = false;
+  /// The call gave a body, maybe an empty one.
+  bool _hasBody = false;
 
-  /// The client that got this request has its timeout, see [_WholeCall].
-  bool _taken = false;
+  /// Not null for a request that `send` of such a client made: a
+  /// [DoxHttpClient] sends it with its own `send`, so the timeout, the
+  /// redirects and the sending again are those of a direct call. It
+  /// completes [abortTrigger] when the call gets a timeout.
+  Completer<void>? _stop;
+
+  /// The call that made this request, when it has a timer.
+  _WholeCall? _call;
 
   /// True after [finalize] or [send].
   bool get finalized => _finalized;
@@ -159,17 +163,22 @@ abstract class DoxHttpBaseRequest {
       }
       if (!persistentConnection) out['connection'] = 'close';
       DoxHttpBaseRequest self = this;
-      if (_whole && abortTrigger == null && self is DoxHttpRequest) {
-        _taken = true;
-        DoxHttpClientResponse res = await client.send(
-          method,
-          url,
-          headers: out,
-          bodyBytes: self._hasBody ? self.bodyBytes : null,
-          timeout: _timeout,
-          followRedirects: _followRedirects,
-          maxRedirects: _maxRedirects,
-        );
+      if (_stop != null && self is DoxHttpRequest) {
+        DoxHttpClientResponse res;
+        _call?.pause();
+        try {
+          res = await client.send(
+            method,
+            url,
+            headers: out,
+            bodyBytes: _hasBody ? self.bodyBytes : null,
+            timeout: _timeout,
+            followRedirects: _followRedirects,
+            maxRedirects: _maxRedirects,
+          );
+        } finally {
+          _call?.resume();
+        }
         return DoxHttpClientStreamedResponse._withHead(
           res,
           Stream<Uint8List>.value(res.bodyBytes),
@@ -178,8 +187,10 @@ abstract class DoxHttpBaseRequest {
       // No body: the client sends `content-length: 0` for POST, PUT and
       // PATCH. A body that has bytes when its length is 0 is a mistake of
       // the caller: fail like a body that is too long.
-      bool empty = length == 0;
-      if (empty) await abort.readBody(body, 0);
+      // A `sendStreamed` call with a body keeps it, also an empty one: such
+      // a call does not follow redirects.
+      bool empty = length == 0 && !(_direct && _hasBody);
+      if (empty) await abort.readBody(body, 0, _timeout ?? client.timeout);
       // dart:io follows redirects only for GET and HEAD. A client that must
       // not follow counts more than the request: a copy of a request has
       // `true` also when nobody set it.
@@ -250,6 +261,7 @@ class RequestAbort {
   bool aborted = false;
   StreamIterator<List<int>>? _reading;
   Timer? _timer;
+  bool _late = false;
   Completer<void>? _waiting;
 
   void _onAbort(void _) {
@@ -271,27 +283,48 @@ class RequestAbort {
   }
 
   /// Reads a whole request [body]. It must have [length] bytes when that
-  /// is not null.
-  Future<Uint8List> readBody(Stream<List<int>> body, int? length) async {
+  /// is not null. It fails when no part comes for [timeout], like an upload
+  /// of [DoxHttpClient.sendStreamed]. `Duration.zero` is no timeout.
+  Future<Uint8List> readBody(
+    Stream<List<int>> body,
+    int? length,
+    Duration timeout,
+  ) async {
     // a copy: the caller may use its buffer again
     BytesBuilder out = BytesBuilder();
     StreamIterator<List<int>> parts = StreamIterator<List<int>>(body);
     _reading = parts;
+    _late = false;
     try {
+      _limitRead(timeout);
       while (await parts.moveNext()) {
+        _limitRead(timeout);
         out.add(parts.current);
         // now, not at the end: the sink may stay open
         if (length != null && out.length > length) break;
       }
     } finally {
+      _timer?.cancel();
       _reading = null;
       parts.cancel().ignore();
     }
     check();
+    if (_late) throw DoxHttpClientException(DoxHttpFailure.timeout, url);
     if (length != null && out.length != length) {
       throw DoxHttpClientException(DoxHttpFailure.badRequestBody, url);
     }
     return out.takeBytes();
+  }
+
+  void _limitRead(Duration timeout) {
+    _timer?.cancel();
+    if (timeout > Duration.zero) _timer = Timer(timeout, _onLate);
+  }
+
+  /// No part of the body came in the timeout. The cancel ends `moveNext`.
+  void _onLate() {
+    _late = true;
+    _reading?.cancel().ignore();
   }
 
   /// Waits for [delay], or until the trigger completes: then it throws.
@@ -312,12 +345,17 @@ DoxHttpRequest _wholeRequest(
   Uri url,
   Map<String, String>? headers,
   String? body,
-  Uint8List? bodyBytes,
-) {
+  Uint8List? bodyBytes, [
+  Completer<void>? stop,
+]) {
   if (body != null && bodyBytes != null) {
     throw ArgumentError('give body or bodyBytes, not both');
   }
-  DoxHttpRequest request = DoxHttpRequest(method, url);
+  DoxHttpRequest request = DoxHttpRequest(
+    method,
+    url,
+    abortTrigger: stop?.future,
+  ).._stop = stop;
   if (headers != null) request.headers.addAll(headers);
   if (bodyBytes != null) request.bodyBytes = bodyBytes;
   if (body != null) {
@@ -341,9 +379,9 @@ DoxHttpBaseRequest sendCall(
   bool? followRedirects,
   int? maxRedirects,
 ) {
-  return _wholeRequest(method, url, headers, body, bodyBytes)
+  Completer<void> stop = Completer<void>();
+  return _wholeRequest(method, url, headers, body, bodyBytes, stop)
     .._direct = true
-    .._whole = true
     .._timeout = timeout
     .._followRedirects = followRedirects
     .._maxRedirects = maxRedirects;
@@ -383,11 +421,18 @@ DoxHttpBaseRequest sendStreamedCall(
 /// A copy of [request] that can go out, with the whole body in [bytes].
 /// Not exported.
 DoxHttpRequest copyRequest(DoxHttpBaseRequest request, Uint8List bytes) {
-  return DoxHttpRequest(
-      request.method,
-      request.url,
-      abortTrigger: request.abortTrigger,
-    )
+  Future<void>? abort = request.abortTrigger;
+  Completer<void>? stop;
+  if (request._stop != null) {
+    // each copy has its own timeout, and also stops with the first one
+    Completer<void> own = stop = Completer<void>();
+    abort?.then((_) {
+      if (!own.isCompleted) own.complete();
+    });
+    abort = own.future;
+  }
+  return DoxHttpRequest(request.method, request.url, abortTrigger: abort)
+    .._stop = stop
     ..headers.addAll(request.headers)
     ..bodyBytes = bytes
     .._persistentConnection = request._persistentConnection
@@ -395,13 +440,14 @@ DoxHttpRequest copyRequest(DoxHttpBaseRequest request, Uint8List bytes) {
     .._followRedirects = request._followRedirects
     .._maxRedirects = request._maxRedirects
     .._direct = request._direct
-    .._whole = request._whole
-    .._hasBody = request is! DoxHttpRequest || request._hasBody;
+    .._hasBody = request._hasBody;
 }
 
 /// A request with a body stream of the caller.
 class _BodyRequest extends DoxHttpBaseRequest {
-  _BodyRequest(super.method, super.url, this._body, {super.abortTrigger});
+  _BodyRequest(super.method, super.url, this._body, {super.abortTrigger}) {
+    _hasBody = true;
+  }
 
   final Stream<List<int>> _body;
 
@@ -491,8 +537,6 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
   Uint8List get bodyBytes => _bodyBytes;
   Uint8List _bodyBytes = Uint8List(0);
 
-  /// Somebody set the body, maybe to an empty one.
-  bool _hasBody = false;
   set bodyBytes(List<int> value) {
     _checkFinalized();
     _hasBody = true;

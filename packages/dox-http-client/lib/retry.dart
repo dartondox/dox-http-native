@@ -6,7 +6,8 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'dox_http_client.dart';
-import 'src/client.dart' show RequestAbort, copyRequest, runTry, takeRequest;
+import 'src/client.dart'
+    show RequestAbort, copyRequest, endWork, runTry, sendCall, startWork;
 
 /// A client that sends a failed request again, like `RetryClient` of
 /// `package:http`. By default it does this for an answer with status 503.
@@ -17,7 +18,10 @@ import 'src/client.dart' show RequestAbort, copyRequest, runTry, takeRequest;
 ///
 /// - It reads the whole body of a request into memory before it sends it.
 /// - Each try is one request on the network: the hooks of [DoxHttpClient]
-///   run for each of them, and the timeout is for one try.
+///   run for each of them, and the timeout is for one try. While it reads
+///   the request body, the timeout is for the wait for each part.
+/// - A client that wraps this one and gets a call with a `timeout` stops
+///   all tries at that timeout.
 /// - It cancels the body of an answer that it does not give to you, so no
 ///   connection stays open for it.
 /// - It does not send an aborted request again. An abort also stops the
@@ -108,14 +112,53 @@ class DoxHttpRetryClient extends DoxHttpBaseClient {
   )?
   _onRetry;
 
+  /// The timeout is for each try, so there is none for all of them.
+  @override
+  Future<DoxHttpClientResponse> send(
+    String method,
+    Uri url, {
+    Map<String, String>? headers,
+    String? body,
+    Uint8List? bodyBytes,
+    Duration? timeout,
+    bool? followRedirects,
+    int? maxRedirects,
+  }) async {
+    DoxHttpBaseRequest request = sendCall(
+      method,
+      url,
+      headers,
+      body,
+      bodyBytes,
+      timeout,
+      followRedirects,
+      maxRedirects,
+    );
+    return DoxHttpClientResponse.fromStream(await sendRequest(request));
+  }
+
   @override
   Future<DoxHttpClientStreamedResponse> sendRequest(
     DoxHttpBaseRequest request,
   ) async {
-    takeRequest(request);
-    RequestAbort abort = RequestAbort(request.abortTrigger, request.url);
     int? length = request.contentLength;
-    Uint8List body = await abort.readBody(request.finalize(), length);
+    Stream<List<int>> body = request.finalize();
+    startWork(request);
+    try {
+      return await _sendTries(request, body, length);
+    } finally {
+      endWork(request);
+    }
+  }
+
+  Future<DoxHttpClientStreamedResponse> _sendTries(
+    DoxHttpBaseRequest request,
+    Stream<List<int>> source,
+    int? length,
+  ) async {
+    RequestAbort abort = RequestAbort(request.abortTrigger, request.url);
+    Duration limit = request.timeout ?? _inner.timeout;
+    Uint8List body = await abort.readBody(source, length, limit);
     for (int i = 0; ; i++) {
       DoxHttpClientStreamedResponse? res;
       try {

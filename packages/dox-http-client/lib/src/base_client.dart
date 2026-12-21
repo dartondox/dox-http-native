@@ -40,9 +40,16 @@ import 'client.dart';
 ///   not say if somebody set them. A copy of them sets `maxRedirects` to 5
 ///   for a call that gave none. No request object follows a redirect when
 ///   the [DoxHttpClient] has `followRedirects: false`.
-/// - The timeout of `get`, `post`, [send] and the others is that of the
-///   call, or [timeout] of this class. This class can not know the timeout
-///   of the inner client: override [timeout] to give it.
+/// - Copy `timeout` and `abortTrigger` too. `abortTrigger` completes when
+///   the call gets a timeout, so the inner client stops the new request.
+///
+/// A `timeout` that a call of `get`, `post`, [send] and the others gives is
+/// for the whole call: all requests of the wrapper, and the whole answer.
+/// With none, [timeout] of this class is the limit, but not for the time in
+/// which a [DoxHttpClient] or a retry client works on the request of the
+/// call: that one has its own timeout. The timeout of [sendStreamed] and of
+/// a request object goes to [sendRequest] in the request, and the client
+/// that sends it has to do it.
 ///
 /// The hooks [DoxHttpClient.requestHeaders] and
 /// [DoxHttpClient.requestListener] run when a [DoxHttpClient] sends a
@@ -105,11 +112,11 @@ abstract class DoxHttpBaseClient with DoxHttpMethods implements DoxHttpClient {
     );
   }
 
-  /// The timeout for the whole answer of `get`, `post`, [send] and the
-  /// others when the call gives none: 30 seconds, like [DoxHttpClient].
-  /// `Duration.zero` is no timeout. It does not count when a
-  /// [DoxHttpClient] gets the request of the call itself: then its own
-  /// timeout counts.
+  /// The timeout of `get`, `post`, [send] and the others when the call
+  /// gives none: 30 seconds, like [DoxHttpClient]. `Duration.zero` is no
+  /// timeout. It starts again when a [DoxHttpClient] that got the request of
+  /// the call is done. Override it when your wrapper sends new requests and
+  /// the inner client has a longer timeout.
   @override
   Duration get timeout => const Duration(seconds: 30);
 
