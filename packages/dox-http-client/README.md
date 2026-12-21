@@ -277,7 +277,9 @@ DoxHttpClientResponse res = await DoxHttpClientResponse.fromStream(
 - `DoxHttpMultipartFile(field, stream, length)` reads a file from a stream. `fromBytes`, `fromString` and `fromPath` are also available.
 - `contentType` of a file is a `String`, for example `'image/png'`.
 - `bodyFields` of `DoxHttpRequest` sends a form as `application/x-www-form-urlencoded`.
-- The text body is always UTF-8.
+- The text body uses `encoding`: the `charset` of the `content-type` header, or UTF-8. `fromString` uses the `charset` of its `contentType` in the same way.
+- Only `GET` and `HEAD` requests follow redirects, like `package:http` on `dart:io`. Other methods get the redirect answer.
+- `persistentConnection = false` sends `connection: close`.
 - `requestHeaders` and `requestListener` also get these requests.
 
 ## Use it with package:http

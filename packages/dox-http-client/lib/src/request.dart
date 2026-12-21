@@ -37,8 +37,9 @@ abstract class DoxHttpBaseRequest {
     _contentLength = value;
   }
 
-  /// If the client goes to the new address of a redirect. A request with
-  /// a body never follows a redirect: you get the redirect answer.
+  /// If the client goes to the new address of a redirect. Like
+  /// package:http on `dart:io`, only `GET` and `HEAD` follow redirects:
+  /// other methods, and a request with a body, get the redirect answer.
   bool get followRedirects => _followRedirects;
   bool _followRedirects = true;
   set followRedirects(bool value) {
@@ -52,6 +53,15 @@ abstract class DoxHttpBaseRequest {
   set maxRedirects(int value) {
     _checkFinalized();
     _maxRedirects = value;
+  }
+
+  /// False sends `connection: close`: the server closes the connection
+  /// after the answer, and the client does not use it again.
+  bool get persistentConnection => _persistentConnection;
+  bool _persistentConnection = true;
+  set persistentConnection(bool value) {
+    _checkFinalized();
+    _persistentConnection = value;
   }
 
   /// True after [finalize] or [send].
@@ -95,7 +105,7 @@ abstract class DoxHttpBaseRequest {
     }
   }
 
-  Future<DoxHttpClientStreamedResponse> _sendWith(DoxHttpClient client) {
+  Future<DoxHttpClientStreamedResponse> _sendWith(DoxHttpClient client) async {
     int? length = contentLength;
     Stream<List<int>> body = finalize();
     // the native client sets these two itself
@@ -105,17 +115,27 @@ abstract class DoxHttpBaseRequest {
       if (name == 'content-length' || name == 'transfer-encoding') continue;
       out[header.key] = header.value;
     }
-    // No body: the client then follows redirects. It sends
-    // `content-length: 0` for POST, PUT and PATCH.
+    if (!persistentConnection) out['connection'] = 'close';
+    // No body: the client sends `content-length: 0` for POST, PUT and
+    // PATCH. A body that has bytes when its length is 0 is a mistake of
+    // the caller: fail like a body that is too long.
     bool empty = length == 0;
-    if (empty) body.drain<void>().ignore();
+    if (empty) {
+      await for (List<int> part in body) {
+        if (part.isNotEmpty) {
+          throw DoxHttpClientException(DoxHttpFailure.badRequestBody, url);
+        }
+      }
+    }
+    // dart:io follows redirects only for GET and HEAD
+    bool follow = followRedirects && (method == 'GET' || method == 'HEAD');
     return client.sendStreamed(
       method,
       url,
       headers: out,
       body: empty ? null : body,
       contentLength: empty ? null : length,
-      followRedirects: followRedirects,
+      followRedirects: follow,
       maxRedirects: maxRedirects,
     );
   }
@@ -199,9 +219,8 @@ class _ClosingBody {
 /// );
 /// ```
 ///
-/// The body is always UTF-8.
-// ponytail: UTF-8 only, no `encoding` like package:http; add it when an app
-// needs another charset.
+/// The text [body] uses [encoding]: the `charset` of the `content-type`
+/// header, or UTF-8.
 class DoxHttpRequest extends DoxHttpBaseRequest {
   DoxHttpRequest(super.method, super.url);
 
@@ -225,19 +244,41 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
     _bodyBytes = value is Uint8List ? value : Uint8List.fromList(value);
   }
 
-  /// The body as text (UTF-8).
+  /// The encoding of [body]: the `charset` of the `content-type` header,
+  /// or [utf8] when there is none. Setting it changes that `charset`. A
+  /// `charset` that Dart does not know throws a [FormatException].
+  Encoding get encoding {
+    String? charset = _charsetOf(headers['content-type']);
+    if (charset == null) return _encoding;
+    Encoding? known = Encoding.getByName(charset);
+    if (known == null) {
+      throw FormatException('Unsupported encoding "$charset".');
+    }
+    return known;
+  }
+
+  Encoding _encoding = utf8;
+  set encoding(Encoding value) {
+    _checkFinalized();
+    _encoding = value;
+    String? type = headers['content-type'];
+    if (type == null) return;
+    headers['content-type'] = '${_withoutCharset(type)}; charset=${value.name}';
+  }
+
+  /// The body as text, in [encoding].
   ///
   /// With no `content-type` header, setting it sets `content-type` to
-  /// `text/plain; charset=utf-8`. A text or XML `content-type` with no
-  /// `charset` gets `charset=utf-8`.
-  String get body => utf8.decode(_bodyBytes);
+  /// `text/plain; charset=<encoding>`. A text or XML `content-type` with
+  /// no `charset` gets the `charset` of [encoding].
+  String get body => encoding.decode(_bodyBytes);
   set body(String value) {
-    bodyBytes = utf8.encode(value);
+    bodyBytes = encoding.encode(value);
     String? type = headers['content-type'];
     if (type == null) {
-      headers['content-type'] = 'text/plain; charset=utf-8';
+      headers['content-type'] = 'text/plain; charset=${encoding.name}';
     } else if (_needsCharset(type) && !_hasCharset(type)) {
-      headers['content-type'] = '$type; charset=utf-8';
+      headers['content-type'] = '$type; charset=${encoding.name}';
     }
   }
 
@@ -254,7 +295,7 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
         'content-type "$_form".',
       );
     }
-    return Uri.splitQueryString(body);
+    return Uri.splitQueryString(body, encoding: encoding);
   }
 
   set bodyFields(Map<String, String> fields) {
@@ -270,8 +311,8 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
     List<String> pairs = <String>[];
     for (MapEntry<String, String> field in fields.entries) {
       pairs.add(
-        '${Uri.encodeQueryComponent(field.key)}='
-        '${Uri.encodeQueryComponent(field.value)}',
+        '${Uri.encodeQueryComponent(field.key, encoding: encoding)}='
+        '${Uri.encodeQueryComponent(field.value, encoding: encoding)}',
       );
     }
     body = pairs.join('&');
@@ -291,11 +332,33 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
     return (semi < 0 ? type : type.substring(0, semi)).trim().toLowerCase();
   }
 
-  static bool _hasCharset(String type) {
+  static bool _hasCharset(String type) => _charsetOf(type) != null;
+
+  /// The `charset` of a `content-type` value, or null.
+  static String? _charsetOf(String? type) {
+    if (type == null) return null;
     for (String param in type.split(';').skip(1)) {
-      if (param.trim().toLowerCase().startsWith('charset=')) return true;
+      String trimmed = param.trim();
+      if (trimmed.toLowerCase().startsWith('charset=')) {
+        String value = trimmed.substring(8).trim();
+        if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+          value = value.substring(1, value.length - 1);
+        }
+        return value;
+      }
     }
-    return false;
+    return null;
+  }
+
+  /// A `content-type` value with its `charset` taken out.
+  static String _withoutCharset(String type) {
+    List<String> kept = <String>[];
+    for (String param in type.split(';')) {
+      if (!param.trim().toLowerCase().startsWith('charset=')) {
+        kept.add(param.trim());
+      }
+    }
+    return kept.join('; ');
   }
 
   /// The types that get a charset, like package:http.

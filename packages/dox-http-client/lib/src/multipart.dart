@@ -161,10 +161,10 @@ class DoxHttpMultipartFile {
     );
   }
 
-  /// A file with the text [value], as UTF-8. The default [contentType] is
-  /// `text/plain`. The content type gets `charset=utf-8`.
-  // ponytail: UTF-8 only; package:http also takes another charset of
-  // contentType. Add it when an app needs one.
+  /// A file with the text [value], in the `charset` of [contentType], or
+  /// UTF-8 when it has none. The default [contentType] is `text/plain`.
+  /// The content type always names its charset. A charset that Dart does
+  /// not know throws a [FormatException].
   factory DoxHttpMultipartFile.fromString(
     String field,
     String value, {
@@ -172,18 +172,34 @@ class DoxHttpMultipartFile {
     String? contentType,
   }) {
     List<String> parts = <String>[];
+    String? charset;
+    int at = -1;
     for (String part in (contentType ?? 'text/plain').split(';')) {
       String trimmed = part.trim();
       if (trimmed.isEmpty) continue;
       if (parts.isNotEmpty && trimmed.toLowerCase().startsWith('charset=')) {
-        continue;
+        charset = trimmed.substring(8).trim().replaceAll('"', '');
+        at = parts.length;
       }
       parts.add(trimmed);
     }
-    parts.add('charset=utf-8');
+    Encoding encoding = utf8;
+    if (charset != null) {
+      Encoding? known = Encoding.getByName(charset);
+      if (known == null) {
+        throw FormatException('Unsupported encoding "$charset".');
+      }
+      encoding = known;
+    }
+    // the charset keeps its place, like MediaType.change of package:http
+    if (at < 0) {
+      parts.add('charset=${encoding.name}');
+    } else {
+      parts[at] = 'charset=${encoding.name}';
+    }
     return DoxHttpMultipartFile.fromBytes(
       field,
-      utf8.encode(value),
+      encoding.encode(value),
       filename: filename,
       contentType: parts.join('; '),
     );

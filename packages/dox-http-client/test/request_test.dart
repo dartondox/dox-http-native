@@ -96,7 +96,13 @@ void main() {
       await req.response.close();
       return;
     }
-    Uint8List body = await collect(req);
+    Uint8List body;
+    try {
+      body = await collect(req);
+    } on HttpException {
+      // tests that fail an upload on purpose close the connection
+      return;
+    }
     req.response.headers.contentType = ContentType.json;
     req.response.write(
       jsonEncode(<String, Object?>{
@@ -107,6 +113,7 @@ void main() {
         'chunked': req.headers.chunkedTransferEncoding,
         'x-a': req.headers.value('x-a'),
         'x-hook': req.headers.value('x-hook'),
+        'connection': req.headers.value('connection'),
         'body': base64.encode(body),
       }),
     );
@@ -210,7 +217,9 @@ void main() {
       expect(body, contains('content-type: text/html; charset=utf-8\r\n'));
       expect(
         body,
-        contains('content-type: text/csv; header=present; charset=utf-8\r\n'),
+        contains(
+          'content-type: text/csv; charset=iso-8859-1; header=present\r\n',
+        ),
       );
     });
 
@@ -278,6 +287,67 @@ void main() {
         await noConnections();
       },
     );
+
+    test('a zero-length file goes out whole', () async {
+      DoxHttpMultipartRequest req = DoxHttpMultipartRequest(
+        'POST',
+        base.resolve('/m'),
+      )..files.add(DoxHttpMultipartFile.fromBytes('f', <int>[]));
+      int length = req.contentLength;
+      Map<String, dynamic> got = await (await DoxHttpClientResponse.fromStream(
+        await req.send(),
+      )).json();
+      expect(got['length'], '$length');
+      expect(base64.decode(got['body'] as String).length, length);
+      await noConnections();
+    });
+
+    test('a file stream that fails midway fails the request', () async {
+      StreamController<List<int>> file = StreamController<List<int>>();
+      DoxHttpMultipartRequest req = DoxHttpMultipartRequest(
+        'POST',
+        base.resolve('/m'),
+      )..files.add(DoxHttpMultipartFile('f', file.stream, 10));
+      Future<DoxHttpClientStreamedResponse> answer = req.send();
+      file.add(<int>[1, 2, 3]);
+      file.addError(StateError('disk gone'));
+      await file.close();
+      await expectLater(answer, throwsStateError);
+      await noConnections();
+    });
+
+    test('a file stream shorter than its length fails', () async {
+      DoxHttpMultipartRequest req =
+          DoxHttpMultipartRequest('POST', base.resolve('/m'))
+            ..files.add(
+              DoxHttpMultipartFile(
+                'f',
+                Stream<List<int>>.value(<int>[1, 2, 3]),
+                10,
+              ),
+            );
+      await expectLater(
+        req.send(),
+        throwsA(
+          isA<DoxHttpClientException>().having(
+            (DoxHttpClientException e) => e.failure,
+            'failure',
+            DoxHttpFailure.badRequestBody,
+          ),
+        ),
+      );
+      await noConnections();
+    });
+
+    test('fromString uses the charset of the content type', () {
+      DoxHttpMultipartFile file = DoxHttpMultipartFile.fromString(
+        'f',
+        'café',
+        contentType: 'text/plain; charset=iso-8859-1',
+      );
+      expect(file.contentType, 'text/plain; charset=iso-8859-1');
+      expect(file.length, 4);
+    });
 
     test('the client hooks get it', () async {
       List<String> seen = <String>[];
@@ -382,12 +452,96 @@ void main() {
       expect(redirect.statusCode, 302);
     });
 
+    test('only GET and HEAD follow a redirect, like dart:io', () async {
+      DoxHttpClient client = DoxHttpClient();
+      addTearDown(client.close);
+      DoxHttpClientResponse empty = await DoxHttpClientResponse.fromStream(
+        await DoxHttpRequest(
+          'POST',
+          base.resolve('/redirect'),
+        ).send(client: client),
+      );
+      expect(empty.statusCode, 302);
+      DoxHttpRequest withBody = DoxHttpRequest(
+        'POST',
+        base.resolve('/redirect'),
+      )..body = 'x';
+      DoxHttpClientResponse full = await DoxHttpClientResponse.fromStream(
+        await withBody.send(client: client),
+      );
+      expect(full.statusCode, 302);
+    });
+
+    test('the body uses the charset of the content type', () async {
+      DoxHttpRequest req = DoxHttpRequest('POST', base.resolve('/latin'))
+        ..headers['content-type'] = 'text/plain; charset=iso-8859-1'
+        ..body = 'café';
+      http.Request ref = http.Request('POST', base.resolve('/latin'))
+        ..headers['content-type'] = 'text/plain; charset=iso-8859-1'
+        ..body = 'café';
+      expect(req.bodyBytes, ref.bodyBytes);
+      expect(req.encoding, latin1);
+      expect(req.body, 'café');
+      Map<String, dynamic> got = await (await DoxHttpClientResponse.fromStream(
+        await req.send(),
+      )).json();
+      expect(base64.decode(got['body'] as String), latin1.encode('café'));
+      await noConnections();
+    });
+
+    test('encoding sets the charset like package:http', () {
+      DoxHttpRequest req = DoxHttpRequest('POST', base)
+        ..encoding = latin1
+        ..body = 'é';
+      http.Request ref = http.Request('POST', base)
+        ..encoding = latin1
+        ..body = 'é';
+      expect(req.headers['content-type'], ref.headers['content-type']);
+      expect(req.bodyBytes, ref.bodyBytes);
+      DoxHttpRequest bad = DoxHttpRequest('POST', base)
+        ..headers['content-type'] = 'text/plain; charset=nope';
+      expect(() => bad.body = 'x', throwsFormatException);
+    });
+
+    test('persistentConnection false sends connection: close', () async {
+      DoxHttpClient client = DoxHttpClient();
+      addTearDown(client.close);
+      DoxHttpRequest req = DoxHttpRequest('GET', base.resolve('/c'))
+        ..persistentConnection = false;
+      Map<String, dynamic> got = await (await DoxHttpClientResponse.fromStream(
+        await req.send(client: client),
+      )).json();
+      expect(got['connection'], 'close');
+      await noConnections();
+    });
+
     test('a bad method throws', () {
       expect(() => DoxHttpRequest('BAD METHOD', base), throwsArgumentError);
     });
   });
 
   group('DoxHttpStreamedRequest', () {
+    test('bytes with contentLength 0 fail, not dropped', () async {
+      DoxHttpStreamedRequest req = DoxHttpStreamedRequest(
+        'PUT',
+        base.resolve('/z'),
+      )..contentLength = 0;
+      // listen for the error first: the sink is sync
+      Future<void> check = expectLater(
+        req.send(),
+        throwsA(
+          isA<DoxHttpClientException>().having(
+            (DoxHttpClientException e) => e.failure,
+            'failure',
+            DoxHttpFailure.badRequestBody,
+          ),
+        ),
+      );
+      req.sink.add(<int>[1, 2, 3]);
+      await req.sink.close();
+      await check;
+    });
+
     test('sends the sink with a contentLength', () async {
       DoxHttpStreamedRequest req = DoxHttpStreamedRequest(
         'POST',

@@ -4,6 +4,7 @@
 - A multipart body has the same bytes as the body of `MultipartRequest` of `package:http`.
 - `send()` with no client makes a client for one request. That client closes when the answer body ends, when you cancel the answer body, or when the request fails.
 - New: `DoxHttpClientResponse.fromStream(response)` reads the whole body of a `DoxHttpClientStreamedResponse`.
+- Like `package:http`: the text body and `fromString` use the `charset` of the `content-type` (`encoding`), only `GET` and `HEAD` follow redirects, and `persistentConnection = false` sends `connection: close`. A streamed request with `contentLength = 0` that gets bytes fails with `badRequestBody`.
 
 ## 0.0.9
 
