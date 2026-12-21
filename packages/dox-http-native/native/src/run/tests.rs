@@ -1147,6 +1147,56 @@ fn graceful_shutdown_finishes_open_requests() {
     panic!("not done");
 }
 
+/// A graceful shutdown answers the requests that no turn has read yet: of
+/// a client in the queue of the kernel, of an open connection, and of a
+/// client that connected but sends its request a bit later. A client that
+/// sends nothing is closed soon.
+#[test]
+fn graceful_shutdown_answers_requests_not_read_yet() {
+    let (mut core, port) = new_core(limits());
+    let mut inb = vec![0u8; 1 << 18];
+    let mut open = connect(port);
+    let mut old = connect(port);
+    accept(&mut core, &mut inb, 2);
+    std::thread::sleep(LAST_READ);
+    let mut waits = connect(port);
+    waits.write_all(b"GET /waits HTTP/1.1\r\n\r\n").unwrap();
+    let mut late = connect(port);
+    let mut silent = connect(port);
+    open.write_all(b"GET /open HTTP/1.1\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    core.wait(Some(Duration::ZERO)); // the poll sees it, no turn read it
+    core.update_clock();
+    core.start_drain();
+    let mut end = Vec::new();
+    old.read_to_end(&mut end)
+        .expect("idle for long: closed now");
+    let mut reqs = collect(&mut core, &mut inb, 2);
+    late.write_all(b"GET /late HTTP/1.1\r\n\r\n").unwrap();
+    reqs.extend(collect(&mut core, &mut inb, 1));
+    assert!(!core.done_due());
+    let mut out = Vec::new();
+    for r in &reqs {
+        ans(&mut out, r.id, 200, 0, b"", b"bye");
+    }
+    core.run(&out, &mut inb, 0).unwrap();
+    for s in [&mut open, &mut waits, &mut late] {
+        let mut got = String::new();
+        s.read_to_string(&mut got).expect("an answer, no reset");
+        assert!(
+            got.contains("connection: close\r\n") && got.ends_with("bye"),
+            "{got:?}"
+        );
+    }
+    let start = Instant::now();
+    while !core.done_due() {
+        core.run(&[], &mut inb, 1000).unwrap();
+        assert!(start.elapsed() < LAST_READ * 2, "not done");
+    }
+    silent.read_to_end(&mut end).expect("closed, no reset");
+    assert!(end.is_empty());
+}
+
 /// A client pipelines requests and never reads the answers: Rust stops
 /// reading its requests while the answers wait, so memory stays small.
 #[test]

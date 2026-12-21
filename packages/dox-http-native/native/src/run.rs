@@ -104,6 +104,9 @@ const MAX_INFLIGHT: usize = 64;
 /// Lingering close: how long, and how many bytes, Rust drops.
 const LINGER: Duration = Duration::from_secs(1);
 const LINGER_MAX: usize = 1 << 20;
+/// A graceful shutdown closes a connection with no request this long after
+/// its connect or its last answer: the next request may be on its way.
+const LAST_READ: Duration = Duration::from_millis(100);
 /// No traffic for this long and the OS checks that the client is still
 /// there (TCP keep-alive, see `keepalive`).
 const KEEPALIVE: Duration = Duration::from_secs(60);
@@ -925,6 +928,9 @@ struct Conn {
     sniff: bool,
     /// in the ready queue
     queued: bool,
+    /// A graceful shutdown waits until this time for one more request, see
+    /// `Core::start_drain`
+    last_read: Option<Instant>,
     /// in the touched list of `respond`
     dirty: bool,
     /// parse no more requests (a close, an error or a shutdown)
@@ -1517,6 +1523,7 @@ impl Conn {
             h2: None,
             sniff: false,
             queued: false,
+            last_read: None,
             dirty: false,
             closing: false,
             upgrading: false,
@@ -1616,6 +1623,17 @@ impl Conn {
         self.body
             .as_ref()
             .is_some_and(|b| b.id.is_some() && !b.full())
+    }
+
+    /// true for HTTP/1.1 with no open request, when it may read one
+    fn idle(&self) -> bool {
+        self.slots.is_empty()
+            && self.body.is_none()
+            && self.ws.is_none()
+            && self.h2.is_none()
+            && self.linger.is_none()
+            && !self.closing
+            && self.can_parse()
     }
 
     /// true when it may read and parse more requests now
@@ -4421,7 +4439,19 @@ impl Core {
             if c.eof || c.h2.is_some() || c.body.as_ref().is_some_and(|b| b.last == self.now) {
                 self.arm_timer(idx); // `Due::Gone`, `Due::Body` or `Due::H2Body`
             }
-            self.service(idx);
+            let c = &mut self.conns[idx];
+            match c.last_read {
+                Some(t) if t <= self.now || c.eof || !c.idle() => {
+                    c.last_read = None;
+                    self.drain_conn(idx);
+                }
+                waits => {
+                    self.service(idx);
+                    if waits.is_some() {
+                        self.arm_timer(idx);
+                    }
+                }
+            }
             if signs && let Some(t) = self.conns.get_mut(idx).and_then(|c| c.tls.as_mut()) {
                 if t.sent > sent {
                     t.flights += 1; // see `Tls::may_sign`
@@ -4460,27 +4490,46 @@ impl Core {
     /// closes after its current answer, WebSockets get 1001.
     fn start_drain(&mut self) {
         self.draining = true;
+        // The kernel resets the clients that still wait in its queue when
+        // the listener closes, so take them first.
+        self.accept_all();
         self.close_listener();
         let all: Vec<usize> = self.conns.iter().map(|(i, _)| i).collect();
         for idx in all {
             let c = &mut self.conns[idx];
-            if let Some(h2) = c.h2.as_mut() {
-                // GOAWAY: the open streams finish, then it closes
-                h2.drain(&mut c.wbuf);
-                self.service(idx);
+            // A request may be there that no turn has read yet, or be on
+            // its way: the client just connected or got an answer. `fill`
+            // reads it, then drains the connection.
+            let until = c.since + LAST_READ;
+            if c.idle() && (c.queued || until > self.now) {
+                c.last_read = Some(until);
+                self.arm_timer(idx);
                 continue;
             }
-            c.closing = true;
-            if let Some(ws) = c.ws.as_mut() {
-                if ws.live {
-                    ws.close(CloseCode::Away);
-                }
-            } else if c.slots.is_empty() && c.body.is_none() {
-                c.shut = true;
-            }
-            self.service(idx);
+            self.drain_conn(idx);
         }
         self.kill_dead();
+    }
+
+    /// One connection of a graceful shutdown: it closes after its open
+    /// requests, or now when it has none.
+    fn drain_conn(&mut self, idx: usize) {
+        let c = &mut self.conns[idx];
+        if let Some(h2) = c.h2.as_mut() {
+            // GOAWAY: the open streams finish, then it closes
+            h2.drain(&mut c.wbuf);
+            self.service(idx);
+            return;
+        }
+        c.closing = true;
+        if let Some(ws) = c.ws.as_mut() {
+            if ws.live {
+                ws.close(CloseCode::Away);
+            }
+        } else if c.slots.is_empty() && c.body.is_none() {
+            c.shut = true;
+        }
+        self.service(idx);
     }
 
     /// true once after a graceful shutdown is over: all connections are
@@ -4590,6 +4639,12 @@ impl Conn {
             return None;
         }
         if !self.busy() {
+            // queued: the next `fill` reads it first
+            if let Some(t) = self.last_read
+                && !self.queued
+            {
+                return Some((t, Due::Head));
+            }
             return Some((self.since + limits.idle, Due::Head));
         }
         // The client closed its side while answers wait. It may still
