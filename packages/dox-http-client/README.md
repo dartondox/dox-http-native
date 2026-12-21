@@ -256,6 +256,30 @@ abort.complete();
 - After the head, the body gets that failure as an error event. Then the body closes.
 - After the end of the body, `abort` does nothing.
 
+## Request objects and forms
+
+`DoxHttpRequest`, `DoxHttpStreamedRequest` and `DoxHttpMultipartRequest` have the same members as `Request`, `StreamedRequest` and `MultipartRequest` of `package:http`. Code for `package:http` works when you change only the names. `DoxHttpMultipartFile` is `MultipartFile` and `DoxHttpClientResponse.fromStream` is `Response.fromStream`.
+
+Send a form with a file (`multipart/form-data`):
+
+```dart
+DoxHttpMultipartRequest req = DoxHttpMultipartRequest('POST', url)
+  ..fields['title'] = 'Cat'
+  ..files.add(DoxHttpMultipartFile.fromBytes('image', bytes, filename: name));
+DoxHttpClientResponse res = await DoxHttpClientResponse.fromStream(
+  await req.send(client: client),
+);
+```
+
+- `send()` with no `client` makes a `DoxHttpClient` with no timeout for this request only. That client closes when the answer body ends, when you cancel the answer body, or when the request fails. Thus you must read the answer body or cancel it.
+- For more than one request, give a `client`. The client keeps its connections open for the next requests.
+- The multipart body has the same bytes as the body of `package:http`. The body goes out as a stream, so a big file does not fill the memory.
+- `DoxHttpMultipartFile(field, stream, length)` reads a file from a stream. `fromBytes`, `fromString` and `fromPath` are also available.
+- `contentType` of a file is a `String`, for example `'image/png'`.
+- `bodyFields` of `DoxHttpRequest` sends a form as `application/x-www-form-urlencoded`.
+- The text body is always UTF-8.
+- `requestHeaders` and `requestListener` also get these requests.
+
 ## Use it with package:http
 
 Some packages take a `Client` of [package:http](https://pub.dev/packages/http). `DoxHttpPackageClient` is such a client. It sends each request through a `DoxHttpClient`:

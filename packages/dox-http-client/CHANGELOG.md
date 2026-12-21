@@ -1,3 +1,10 @@
+## Unreleased
+
+- New: request objects with the same members as those of `package:http`. Code for `package:http` works when you change only the names. `DoxHttpRequest` (`body`, `bodyBytes`, `bodyFields`), `DoxHttpStreamedRequest` (`sink`), `DoxHttpMultipartRequest` (`fields`, `files`) and `DoxHttpMultipartFile` (`fromBytes`, `fromString`, `fromPath`) are new. `DoxHttpBaseRequest` is their base class. `send({client})` gives a `DoxHttpClientStreamedResponse`.
+- A multipart body has the same bytes as the body of `MultipartRequest` of `package:http`.
+- `send()` with no client makes a client for one request. That client closes when the answer body ends, when you cancel the answer body, or when the request fails.
+- New: `DoxHttpClientResponse.fromStream(response)` reads the whole body of a `DoxHttpClientStreamedResponse`.
+
 ## 0.0.9
 
 - Fix: a request to a host with an IPv6 address and an IPv4 address timed out when the machine has no IPv6 route. The client now tries all addresses of the host, as RFC 8305 (Happy Eyeballs) says. It puts the addresses of the two families in turn, so a host with many IPv6 addresses does not hide its IPv4 addresses. If an address has not connected after 250 ms, the next address starts too. The first address that connects wins. An address that fails lets the next address start at once. The client remembers an address that won after the first address, for 10 minutes, and tries it first for the next connections to the host. The request timeout is the same as before.
