@@ -22,7 +22,9 @@ Future<void> main(List<String> a) async {
   int at(double q) => times[(times.length * q).floor()];
   int peak = 0;
   for (String line in File('/proc/self/status').readAsLinesSync()) {
-    if (line.startsWith('VmHWM')) peak = int.parse(line.split(RegExp(r'\s+'))[1]);
+    if (line.startsWith('VmHWM')) {
+      peak = int.parse(line.split(RegExp(r'\s+'))[1]);
+    }
   }
   ProcessResult cpu = Process.runSync('cat', <String>['/proc/$pid/stat']);
   List<String> f = (cpu.stdout as String).split(' ');

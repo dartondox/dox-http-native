@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:developer' show Timeline;
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -8,7 +9,11 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'addresses.dart';
+import 'answer.dart';
 import 'bindings.dart';
+import 'libc.dart' as c;
+import 'poller.dart';
+import 'waker.dart';
 
 part 'dart_engine.dart';
 part 'methods.dart';
@@ -157,7 +162,7 @@ abstract class _Pending {
 
   /// When the request fails with a timeout, in microseconds of
   /// [DoxHttpClient._clock]. 0: never.
-  final int deadline;
+  int deadline;
 
   /// The addresses of the host, and the one in use.
   List<InternetAddress> addresses = const <InternetAddress>[];
@@ -185,6 +190,12 @@ abstract class _Pending {
 
   /// The id of the record in Rust.
   int id = 0;
+
+  /// The Dart engine: the connection that has it, or null.
+  _DConn? conn;
+
+  /// The Dart engine: it was sent a second time. Never a third time.
+  bool retried = false;
 
   void fail(Object error, StackTrace trace);
 }
@@ -264,6 +275,9 @@ class _StreamPending extends _Pending {
   /// Bytes that went to the listener, and bytes of that Rust knows.
   int consumed = 0;
   int credited = 0;
+
+  /// The Dart engine: bytes that came in [onPart].
+  int received = 0;
 
   // the request body
   StreamSubscription<List<int>>? _sub;
@@ -620,7 +634,12 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     Future<List<InternetAddress>> Function(String host)? lookup,
   }) : _lookup = lookup ?? InternetAddress.lookup {
     if (_mode == 'dart') {
-      _engine = _DartEngine(this);
+      _engine = _DartEngine(
+        this,
+        maxConnectionsPerHost,
+        maxResponseSize,
+        idleTimeout,
+      );
       return;
     }
     _ensureAvailable();
@@ -659,7 +678,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     _sizeIn(_inSize);
   }
 
-  /// prototype switch: rust, rustfix (redirect check fix) or dart
+  /// The engine: `rust`, `rustfix` (with the fix of the redirect check) or
+  /// `dart`. The Dart engine has no HTTPS, HTTP/2 and decoding yet.
   static final String _mode = Platform.environment['DOX_ENGINE'] ?? 'rust';
   static final bool _statusFirst = _mode != 'rust';
   _DartEngine? _engine;
@@ -1270,7 +1290,14 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
         !_hasHeader(headers, 'accept-encoding') &&
         !_hasHeader(headers, 'range');
     if (coded) flags |= _decode;
-    Uint8List request = _encode(method, url, headers, body, bodyBytes, coded);
+    Uint8List request = _encode(
+      method,
+      url,
+      headers,
+      body,
+      bodyBytes,
+      coded && _engine == null,
+    );
     // the length of a request record is 32 bits
     if (request.length > _maxRequest) {
       throw ArgumentError('the request is too big (over 2 GiB)');
@@ -1333,7 +1360,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       headers,
       null,
       null,
-      coded,
+      coded && _engine == null,
       stream: body != null,
       streamLength: contentLength,
     );
@@ -1362,6 +1389,12 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
 
   /// Looks up the host of [pending] and sends it.
   void _start(_Pending pending) {
+    if (_engine != null && pending.flags & _tls != 0) {
+      return pending.fail(
+        UnsupportedError('DOX_ENGINE=dart has no https:// yet'),
+        StackTrace.current,
+      );
+    }
     InternetAddress? address = InternetAddress.tryParse(pending.url.host);
     if (address != null) {
       pending.addresses = <InternetAddress>[address];
@@ -1376,7 +1409,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   void close() {
     if (_closed) return;
     _closed = true;
-    if (_engine != null) return _engine!.close();
+    _DartEngine? engine = _engine;
+    if (engine != null) return engine.close();
     _finalizer.detach(this);
     _ports.detach(this);
     _busy.remove(this);
@@ -1392,6 +1426,11 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
 
   /// Rust forgets the request of [pending], and the client does too.
   void _forget(_StreamPending pending) {
+    _DartEngine? engine = _engine;
+    if (engine != null) {
+      pending._stopUpload();
+      return engine.cancel(pending);
+    }
     _open.remove(pending.id);
     pending._stopUpload();
     if (_closed) return;
@@ -1445,6 +1484,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   /// does the framing: it knows if the connection is HTTP/1.1 or HTTP/2.
   void _sendBody(_StreamPending pending, Uint8List bytes) {
     if (_closed) return;
+    _DartEngine? engine = _engine;
+    if (engine != null) return engine.body(pending, bytes);
     for (int at = 0; at < bytes.length; at += _partMax) {
       int end = at + _partMax < bytes.length ? at + _partMax : bytes.length;
       int start = _record(pending.id, _qPart, end - at);
@@ -1456,6 +1497,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   /// The request body is whole, or the caller stops it ([aborted]).
   void _sendEnd(_StreamPending pending, bool aborted) {
     if (_closed) return;
+    _DartEngine? engine = _engine;
+    if (engine != null) return engine.endBody(pending, aborted);
     _record(pending.id, _qEnd, 0);
     // the flag is in the head of the record
     int at = _len - _reqHead;
@@ -1465,6 +1508,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   /// Tells Rust how many answer body bytes the listener got.
   void _sendCredit(_StreamPending pending) {
     if (_closed) return;
+    _DartEngine? engine = _engine;
+    if (engine != null) return engine.resume(pending);
     _record(pending.id, _qCredit, 0);
     int at = _len - _reqHead;
     ByteData.sublistView(
@@ -1652,7 +1697,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       // Rust needs all of it, not what a lookup left.
       if (pending.uploadWait != 0) timeoutMs = _ceilMs(pending.uploadWait);
     }
-    if (_engine != null) return _engine!.submit(pending as _WholePending);
+    _DartEngine? engine = _engine;
+    if (engine != null) return engine.submit(pending);
     InternetAddress address = pending.addresses[pending.index];
     Uint8List request = pending.request;
     // the server name, to check the certificate against
@@ -1905,6 +1951,12 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       }
       _lookups.remove(pending.url.host);
       return _fail(pending, DoxHttpFailure.connectionFailed);
+    }
+    if (error == _eCoded) {
+      return pending.fail(
+        UnsupportedError('DOX_ENGINE=dart can not decode this body yet'),
+        StackTrace.current,
+      );
     }
     _fail(pending, switch (error) {
       2 => DoxHttpFailure.timeout,

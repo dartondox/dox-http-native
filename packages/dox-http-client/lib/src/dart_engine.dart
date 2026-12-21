@@ -1,577 +1,910 @@
 part of 'client.dart';
 
-// PROTOTYPE, Linux only: the HTTP/1.1 engine of the client in Dart. Plain
-// http://, whole answers. No TLS, HTTP/2, gzip, streams or connect race.
+/// Where a [_DConn] is in its answer.
+const int _mHead = 0;
 
-@Native<Int32 Function(Int32, Int32, Int32)>(symbol: 'socket', isLeaf: true)
-external int _cSocket(int domain, int type, int protocol);
-@Native<Int32 Function(Int32, Pointer<Uint8>, Uint32)>(
-  symbol: 'connect',
-  isLeaf: true,
-)
-external int _cConnect(int fd, Pointer<Uint8> address, int length);
-@Native<Int32 Function(Int32, Int32, Int32, Pointer<Uint8>, Uint32)>(
-  symbol: 'setsockopt',
-  isLeaf: true,
-)
-external int _cSetOpt(int fd, int level, int name, Pointer<Uint8> v, int n);
-@Native<Int32 Function(Int32, Int32, Int32, Pointer<Uint8>, Pointer<Uint8>)>(
-  symbol: 'getsockopt',
-  isLeaf: true,
-)
-external int _cGetOpt(
-  int fd,
-  int level,
-  int name,
-  Pointer<Uint8> v,
-  Pointer<Uint8> n,
-);
-@Native<IntPtr Function(Int32, Pointer<Uint8>, Size, Int32)>(
-  symbol: 'recv',
-  isLeaf: true,
-)
-external int _cRecv(int fd, Pointer<Uint8> buf, int length, int flags);
-@Native<IntPtr Function(Int32, Pointer<Uint8>, Size, Int32)>(
-  symbol: 'send',
-  isLeaf: true,
-)
-external int _cSend(int fd, Pointer<Uint8> buf, int length, int flags);
-@Native<Int32 Function(Int32)>(symbol: 'close', isLeaf: true)
-external int _cClose(int fd);
-@Native<Int32 Function(Int32)>(symbol: 'epoll_create1', isLeaf: true)
-external int _cEpollCreate(int flags);
-@Native<Int32 Function(Int32, Int32, Int32, Pointer<Uint8>)>(
-  symbol: 'epoll_ctl',
-  isLeaf: true,
-)
-external int _cEpollCtl(int epfd, int op, int fd, Pointer<Uint8> event);
-@Native<Int32 Function(Int32, Pointer<Uint8>, Int32, Int32)>(
-  symbol: 'epoll_wait',
-  isLeaf: true,
-)
-external int _cEpollNow(int epfd, Pointer<Uint8> events, int max, int ms);
-@Native<Int32 Function(Int32, Pointer<Uint8>, Int32, Int32)>(
-  symbol: 'epoll_wait',
-)
-external int _cEpollWait(int epfd, Pointer<Uint8> events, int max, int ms);
-@Native<Int32 Function(Uint32, Int32)>(symbol: 'eventfd', isLeaf: true)
-external int _cEventFd(int initval, int flags);
-@Native<IntPtr Function(Int32, Pointer<Uint8>, Size)>(
-  symbol: 'write',
-  isLeaf: true,
-)
-external int _cWrite(int fd, Pointer<Uint8> buf, int length);
-@Native<Pointer<Int32> Function()>(symbol: '__errno_location', isLeaf: true)
-external Pointer<Int32> _cErrno();
-@Native<Pointer<Uint8> Function(Size)>(symbol: 'malloc', isLeaf: true)
-external Pointer<Uint8> _cMalloc(int size);
-@Native<Void Function(Pointer<Uint8>)>(symbol: 'free', isLeaf: true)
-external void _cFree(Pointer<Uint8> p);
+/// a body with a length
+const int _mLength = 1;
+const int _mChunked = 2;
 
-const int _epIn = 1;
-const int _epOut = 4;
-const int _epOneShot = 1 << 30;
-const int _epAdd = 1;
-const int _epMod = 3;
-const int _noSignal = 0x4000;
-const int _againErr = 11;
+/// a body that ends with the connection
+const int _mEnd = 3;
 
-final bool _packedEvent = Abi.current() == Abi.linuxX64;
-final int _evSize = _packedEvent ? 12 : 16;
-final int _evData = _packedEvent ? 4 : 8;
+/// The errors of a request, as in native/src/client.rs. The parsers of
+/// answer.dart give 4 (bad) and 5 (too big).
+const int _eConnect = 1;
+const int _eTimeout = 2;
+const int _eClosed = 3;
+const int _eTooBig = 5;
 
-/// One connection of [_DartEngine].
-class _DConn {
-  _DConn(this.fd, this.pool);
+/// A body with a coding that this engine can not decode yet.
+const int _eCoded = 7;
 
-  final int fd;
+/// One connection of [_DartEngine]. It has one request at a time.
+class _DConn implements Finalizable {
+  _DConn(this.pool);
+
   final _DPool pool;
-  _WholePending? req;
 
+  /// The socket, -1 while a race runs. A finalizer closes it when nobody
+  /// uses the client any more, and when the isolate ends.
+  int fd = -1;
+
+  /// the poll events it has interest in
+  int events = 0;
+  _Pending? req;
+
+  /// The tick in which it opened its last socket. An event of that tick is
+  /// for an old socket with the same number.
+  int born = 0;
+
+  /// The connect goes on, as a race when it has more than one address.
   bool connecting = true;
-  bool wantOut = false;
+  _DRace? race;
+
+  /// how many addresses the connect tried, 0 when it had only one
+  int tried = 0;
   bool closed = false;
 
   /// It had an answer before: the server may have closed it.
   bool used = false;
 
-  /// Bytes of the request that went out.
+  /// when its last answer was whole
+  int idleSince = 0;
+
+  // the request
+
+  /// The bytes to send: out[0, outLen). [sent] of them went out.
+  Uint8List out = _noLines;
+  int outLen = 0;
   int sent = 0;
 
-  /// Bytes of an answer that is not whole yet.
+  /// a send failed: the read shows why
+  bool broken = false;
+
+  // a request with a body stream
+
+  /// All bytes that went out, how many of them the request knows, and how
+  /// many bytes of chunk framing are in the request so far.
+  int wrote = 0;
+  int told = 0;
+  int framing = 0;
+
+  /// The body did not end yet, or the caller stopped it.
+  bool more = false;
+  bool aborted = false;
+
+  // the answer
+  int mode = _mHead;
+
+  /// bytes that wait for more: a head or a chunk line that is not whole
   Uint8List? held;
   int heldLen = 0;
 
-  // an answer whose length is known: its bytes go straight to [body]
+  int status = 0;
+  Uint8List lines = _noLines;
+  bool keep = false;
+
+  /// the length of the body, for [_mLength]
+  int length = 0;
+  ChunkReader? chunks;
+
+  /// The body so far: body[0, bodyLen). A streamed answer has only the
+  /// count.
   Uint8List? body;
   int bodyLen = 0;
-  Uint8List? lines;
-  int status = 0;
-  bool keep = true;
+}
 
-  int idleSince = 0;
+/// The connect race of a connection with more than one address (RFC 8305):
+/// when an address has not connected after [_DartEngine._raceDelay], the
+/// next one starts too. One that fails starts the next one at once. The
+/// first one that connects wins.
+class _DRace {
+  _DRace(this.total);
+
+  /// how many addresses there are, and the place of the next one
+  final int total;
+  int next = 0;
+
+  /// when the next one starts
+  int nextAt = 0;
+  final List<_DDial> dials = <_DDial>[];
+}
+
+/// One connect of a race.
+class _DDial implements Finalizable {
+  _DDial(this.fd, this.place);
+
+  final int fd;
+  final int place;
 }
 
 /// The connections to one address and port.
 class _DPool {
-  _DPool(this.address);
+  _DPool(this.key, this.address, this.port);
 
+  /// its key in [_DartEngine._pools]
+  final int key;
   final Uint8List address;
+  final int port;
   final List<_DConn> idle = <_DConn>[];
+
+  /// open connections, busy and idle
+  int count = 0;
+
+  /// requests that wait for a connection
+  Queue<_Pending>? queue;
+
+  /// [_DartEngine._pump] works on it
+  bool pumping = false;
 }
 
-/// The result of [_DartEngine._head].
-class _DHead {
-  int status = 0;
-  int end = 0;
-  int length = -1;
-  bool chunked = false;
-  bool keep = true;
-  bool coded = false;
-  late Uint8List lines;
-}
-
-class _DartEngine {
-  _DartEngine(this.client) {
-    _ep = _cEpollCreate(0x80000);
-    _outer = _cEpollCreate(0x80000);
-    _stopFd = _cEventFd(0, 0x80800);
-    _ctl(_outer, _epAdd, _stopFd, _epIn);
-    _ctl(_outer, _epAdd, _ep, 0);
-    _port = RawReceivePort(_onWake)..keepIsolateAlive = false;
-    Isolate.spawn(_helper, <Object>[_outer, _stopFd, _port.sendPort]);
+/// The HTTP/1.1 engine in Dart, on the sockets of the OS. Only `http://`.
+///
+/// All work is in [submit] (the request goes out at once) and in [_tick],
+/// which reads the sockets that are ready. After a tick with events the next
+/// one comes after a turn of the event loop. Else the [Waker] wakes the
+/// engine.
+///
+/// Code of the user (a listener, the source of a body) can run inside of the
+/// calls to a [_StreamPending]. It can start or stop requests and close the
+/// client: after such a call, the state of the connection is checked again.
+class _DartEngine implements Wakeable {
+  _DartEngine(this.client, int maxPerHost, int maxBody, Duration idleTimeout)
+    : _maxPerHost = maxPerHost < 0 ? 0 : maxPerHost,
+      _maxWhole = maxBody <= 0 || maxBody > _bodyLimit ? _bodyLimit : maxBody,
+      _maxStream = maxBody <= 0 ? noLimit : maxBody,
+      _idleTime = idleTimeout.inMicroseconds {
+    _waker = Waker.get();
+    _poller = Poller(event: _waker.wakeEvent);
+    _waker.join(_poller, this);
+    _collected.attach(this, (_waker, _poller), detach: this);
   }
 
   final DoxHttpClient client;
-  late final int _ep;
-  late final int _outer;
-  late final int _stopFd;
-  late final RawReceivePort _port;
+  late final Waker _waker;
+  late final Poller _poller;
+
+  /// For a client that was collected. The finalizers of its connections
+  /// close them.
+  static final Finalizer<(Waker, Poller)> _collected =
+      Finalizer<(Waker, Poller)>(((Waker, Poller) of) => of.$1.leave(of.$2));
+
+  final int _maxPerHost;
+
+  /// The biggest body of a whole answer, and of a streamed one.
+  final int _maxWhole;
+  final int _maxStream;
+
+  /// The biggest whole body when the caller gives no limit: 4 GiB, as in the
+  /// Rust engine.
+  static const int _bodyLimit = 0xffffffff - maxHead - 24;
+
+  /// 0 or less: idle connections stay open.
+  final int _idleTime;
 
   final Map<int, _DPool> _pools = <int, _DPool>{};
-  final Map<int, _DConn> _conns = <int, _DConn>{};
-  int _busy = 0;
-  bool _ticking = false;
-  bool _armed = false;
-  Timer? _sweeper;
 
-  static const int _maxEvents = 256;
-  final Uint8List _events = Uint8List(_maxEvents * 16);
-  late final ByteData _ev = ByteData.sublistView(_events);
-  final Uint8List _change = Uint8List(16);
-  late final ByteData _ch = ByteData.sublistView(_change);
+  /// The connections by socket. One that connects can have more sockets.
+  final Map<int, _DConn> _conns = <int, _DConn>{};
+
+  /// requests with no whole answer
+  int _busy = 0;
+
+  /// how many connections connect
+  int _connecting = 0;
+
+  /// counts the ticks
+  int _turn = 0;
+
+  /// A tick runs, or a timer for one does.
+  bool _ticking = false;
+
+  /// The waker will call [onWake].
+  bool _armed = false;
+
+  /// The first time that something is due, in microseconds of the clock of
+  /// the client. What was due can be over by then.
+  int _due = _never;
+  static const int _never = 0x7fffffffffffffff;
+
+  /// The clock of the waker at time 0 of the clock of the client.
+  late final int _clockStart = Timeline.now - client._clock.elapsedMicroseconds;
+
+  /// How long an address has to connect before the next one starts too.
+  static const int _raceDelay = 250000;
+
+  /// Idle connections are checked at most this often.
+  static const int _sweepStep = 1000000;
+
   static const int _bufSize = 1 << 18;
   final Uint8List _buf = Uint8List(_bufSize);
-  final _DHead _h = _DHead();
 
-  /// Sleeps in the kernel until [_ep] has events, posts one message.
-  static void _helper(List<Object> args) {
-    int outer = args[0] as int;
-    int stop = args[1] as int;
-    SendPort port = args[2] as SendPort;
-    Pointer<Uint8> buf = _cMalloc(16 * 4);
-    int data = Abi.current() == Abi.linuxX64 ? 4 : 8;
-    int size = Abi.current() == Abi.linuxX64 ? 12 : 16;
-    Isolate.current.setErrorsFatal(true);
-    while (true) {
-      int n = _cEpollWait(outer, buf, 4, 1000);
-      for (int i = 0; i < n; i++) {
-        if ((buf + i * size + data).cast<Int32>().value == stop) {
-          _cClose(outer);
-          _cClose(stop);
-          _cFree(buf);
-          return;
-        }
-        port.send(null);
-      }
-    }
-  }
+  /// for the look at an idle connection
+  final Uint8List _one = Uint8List(1);
+  final AnswerHead _head = AnswerHead();
 
-  void _ctl(int ep, int op, int fd, int events) {
-    _ch.setUint32(0, events, Endian.host);
-    _ch.setInt32(_evData, fd, Endian.host);
-    _cEpollCtl(ep, op, fd, _change.address);
-  }
+  /// A streamed answer holds at most this many bytes that its listener did
+  /// not get.
+  static const int _high = 256 * 1024;
 
-  void submit(_WholePending req) {
-    Uint8List raw = req.addresses[req.index].rawAddress;
-    if (raw.length != 4) return client._fail(req, DoxHttpFailure.connectionFailed);
-    int port = req.url.port;
-    int key = (raw[0] << 40) | (raw[1] << 32) | (raw[2] << 24) | (raw[3] << 16) | port;
-    _DPool pool = _pools[key] ??= _DPool(
-      Uint8List(16)
-        ..[0] = 2
-        ..[2] = port >> 8
-        ..[3] = port & 0xff
-        ..setRange(4, 8, raw),
-    );
+  /// The first piece of memory for a big body. The server can say any
+  /// length, so the rest comes only when this much is there.
+  static const int _firstBody = 64 << 20;
+
+  /// the streams that got parts in this tick
+  final List<_StreamPending> _touched = <_StreamPending>[];
+
+  // ---- the requests ----
+
+  void submit(_Pending req) {
     if (_busy++ == 0) {
-      _port.keepIsolateAlive = true;
+      _waker.busy(true);
       DoxHttpClient._busy.add(client);
-      _sweeper ??= Timer.periodic(const Duration(milliseconds: 100), _sweep);
     }
-    if (pool.idle.isNotEmpty) {
-      _DConn conn = pool.idle.removeLast();
-      conn
-        ..req = req
-        ..sent = 0;
-      _write(conn);
+    if (req is _StreamPending) req.handed = req.request.length;
+    // the timeout of an upload starts again each time bytes go out
+    if (req.uploadWait != 0) {
+      req.deadline = client._clock.elapsedMicroseconds + req.uploadWait;
+    }
+    if (req.deadline != 0) _dueAt(req.deadline);
+    _begin(_pool(req.addresses[req.index].rawAddress, req.url.port), req);
+    if (!_ticking && !_armed && !client._closed) _arm();
+  }
+
+  /// The pool of an address. The key of an IPv4 address is the address and
+  /// the port. That of an IPv6 address is a hash: the next key when another
+  /// address has it.
+  _DPool _pool(Uint8List address, int port) {
+    int key = port;
+    if (address.length == 4) {
+      for (int i = 0; i < 4; i++) {
+        key = key << 8 | address[i];
+      }
     } else {
-      _open(pool, req);
-    }
-    if (!_ticking && !_armed) _arm();
-  }
-
-  void _open(_DPool pool, _WholePending req) {
-    int fd = _cSocket(2, 0x80801, 0);
-    if (fd < 0) return _done(req, 1);
-    _ch.setInt32(0, 1, Endian.host);
-    _cSetOpt(fd, 6, 1, _change.address, 4);
-    _cConnect(fd, pool.address.address, 16);
-    _DConn conn = _DConn(fd, pool)..req = req;
-    _conns[fd] = conn;
-    _ctl(_ep, _epAdd, fd, _epIn | _epOut);
-    conn.wantOut = true;
-  }
-
-  void _write(_DConn conn) {
-    Uint8List bytes = conn.req!.request;
-    int sent = conn.sent;
-    while (sent < bytes.length) {
-      int n = sent == 0
-          ? _cSend(conn.fd, bytes.address, bytes.length, _noSignal)
-          : _cSend(
-              conn.fd,
-              Uint8List.sublistView(bytes, sent).address,
-              bytes.length - sent,
-              _noSignal,
-            );
-      if (n < 0) {
-        int err = _cErrno().value;
-        if (err != _againErr && err != 4) {
-          // the read shows the close and gives the error
-          break;
-        }
-        conn.sent = sent;
-        if (!conn.wantOut) {
-          conn.wantOut = true;
-          _ctl(_ep, _epMod, conn.fd, _epIn | _epOut);
-        }
-        return;
+      for (int i = 0; i < address.length; i++) {
+        key = (key * 31 + address[i]) & 0xffffffffffff;
       }
-      sent += n;
+      key |= 1 << 60;
     }
-    conn.sent = sent;
-    if (conn.wantOut) {
-      conn.wantOut = false;
-      _ctl(_ep, _epMod, conn.fd, _epIn);
-    }
-  }
-
-  void _arm() {
-    _armed = true;
-    _ctl(_outer, _epMod, _ep, _epIn | _epOneShot);
-  }
-
-  void _onWake(Object? _) {
-    _armed = false;
-    if (!_ticking) _tick();
-  }
-
-  void _tick() {
-    _ticking = false;
-    if (client._closed) return;
-    int n = _cEpollNow(_ep, _events.address, _maxEvents, 0);
-    for (int i = 0; i < n; i++) {
-      int at = i * _evSize;
-      _DConn? conn = _conns[_ev.getInt32(at + _evData, Endian.host)];
-      if (conn != null) _ready(conn, _ev.getUint32(at, Endian.host));
-    }
-    if (n > 0 && _busy > 0) {
-      // more answers may wait: look again after a turn of the event loop
-      _ticking = true;
-      Timer.run(_tick);
-    } else if (!_armed) {
-      _arm();
-    }
-  }
-
-  void _ready(_DConn conn, int events) {
-    if (conn.connecting) {
-      if (events & ~_epIn == 0) return;
-      Uint8List v = Uint8List(4);
-      Uint8List n = Uint8List(4)..[0] = 4;
-      _cGetOpt(conn.fd, 1, 4, v.address, n.address);
-      if (v[0] != 0 || v[1] != 0) return _lost(conn, 1);
-      conn.connecting = false;
-      _write(conn);
-      return;
-    }
-    if (events & _epOut != 0 && conn.req != null) _write(conn);
-    if (events & ~_epOut != 0) _read(conn);
-  }
-
-  void _read(_DConn conn) {
-    while (!conn.closed) {
-      Uint8List? body = conn.body;
-      if (body != null) {
-        int left = body.length - conn.bodyLen;
-        int n = _cRecv(
-          conn.fd,
-          Uint8List.sublistView(body, conn.bodyLen).address,
-          left,
-          0,
-        );
-        if (n <= 0) return _noBytes(conn, n);
-        conn.bodyLen += n;
-        if (n == left) _finish(conn, conn.status, conn.lines!, body, conn.keep);
-        return;
-      }
-      Uint8List buf = _buf;
-      int n = _cRecv(conn.fd, buf.address, _bufSize, 0);
-      if (n <= 0) return _noBytes(conn, n);
-      if (conn.req == null) {
-        // bytes with no request: the server is not in step
-        return _drop(conn);
-      }
-      Uint8List? held = conn.held;
-      if (held != null) {
-        int total = conn.heldLen + n;
-        if (total > held.length) {
-          held = Uint8List(total * 2)..setRange(0, conn.heldLen, held);
-          conn.held = held;
-        }
-        held.setRange(conn.heldLen, total, buf);
-        conn.heldLen = total;
-        buf = held;
-        n = total;
-      }
-      _parse(conn, buf, n);
-      return;
-    }
-  }
-
-  void _noBytes(_DConn conn, int n) {
-    if (n < 0) {
-      int err = _cErrno().value;
-      if (err == _againErr || err == 4) return;
-    } else if (conn.held != null && _h.end >= 0) {
-      // the end of a body with no length
-      Uint8List held = conn.held!;
-      int at = _head(held, conn.heldLen, conn.req!);
-      if (at > 0 && _h.length < 0 && !_h.chunked) {
-        return _finish(
-          conn,
-          _h.status,
-          _h.lines,
-          held.sublist(at, conn.heldLen),
-          false,
-        );
-      }
-    }
-    _lost(conn, 3);
-  }
-
-  void _parse(_DConn conn, Uint8List buf, int n) {
-    _WholePending req = conn.req!;
-    int from = 0;
-    int at = _head(buf, n, req);
-    if (at < 0) return _lost(conn, 4);
-    if (at == 0) return _hold(conn, buf, n);
-    from = at;
-    _DHead h = _h;
-    if (h.coded) return _lost(conn, 4); // no gzip in the prototype
-    if (h.length >= 0) {
-      int have = n - from;
-      if (have > h.length) return _lost(conn, 4);
-      if (have == h.length) {
-        return _finish(
-          conn,
-          h.status,
-          h.lines,
-          h.length == 0 ? _noLines : buf.sublist(from, n),
-          h.keep,
-        );
-      }
-      conn
-        ..body = (Uint8List(h.length)..setRange(0, have, buf, from))
-        ..bodyLen = have
-        ..status = h.status
-        ..lines = h.lines
-        ..keep = h.keep
-        ..held = null
-        ..heldLen = 0;
-      // the rest may be there: the next event reads it
-      return;
-    }
-    if (h.chunked) {
-      Uint8List? body = _chunks(buf, from, n);
-      if (body == null) return _hold(conn, buf, n);
-      return _finish(conn, h.status, h.lines, body, h.keep);
-    }
-    _hold(conn, buf, n); // the body ends with the connection
-  }
-
-  void _hold(_DConn conn, Uint8List buf, int n) {
-    if (conn.held != null) return;
-    conn
-      ..held = (Uint8List(n * 2)..setRange(0, n, buf))
-      ..heldLen = n;
-  }
-
-  /// The body in chunks from [p], or null when it is not whole.
-  /// ponytail: starts again at the first chunk on each read; the real one
-  /// keeps its place.
-  static Uint8List? _chunks(Uint8List b, int p, int n) {
-    BytesBuilder out = BytesBuilder();
     while (true) {
-      int size = 0;
-      while (true) {
-        if (p >= n) return null;
-        int c = b[p++];
-        if (c == 0x0d) break;
-        int digit = c <= 0x39 ? c - 0x30 : (c | 0x20) - 0x57;
-        size = size << 4 | digit;
-      }
-      p++; // \n
-      if (p + size + 2 > n) return null;
-      if (size == 0) return out.takeBytes();
-      out.add(Uint8List.sublistView(b, p, p + size));
-      p += size + 2;
+      _DPool? pool = _pools[key];
+      if (pool == null) return _pools[key] = _DPool(key, address, port);
+      if (pool.port == port && _same(pool.address, address)) return pool;
+      key++;
     }
   }
 
-  /// Reads the head of an answer into [_h]. The place after it, 0 when it
-  /// is not whole, -1 when it is not HTTP.
-  int _head(Uint8List b, int n, _WholePending req) {
-    _DHead h = _h;
-    int p = 0;
-    while (true) {
-      // HTTP/1.x 200 OK
-      if (n - p < 14) return 0;
-      if (b[p] != 0x48 || b[p + 5] != 0x31 || b[p + 8] != 0x20) return -1;
-      int status =
-          (b[p + 9] - 0x30) * 100 + (b[p + 10] - 0x30) * 10 + b[p + 11] - 0x30;
-      if (status < 100 || status > 999) return -1;
-      h
-        ..status = status
-        ..length = -1
-        ..chunked = false
-        ..coded = false
-        ..keep = b[p + 7] != 0x30;
-      // `:reason\n`, then `name:value\n` with the name in lower case
-      int max = n - p < 65536 ? n - p : 65536;
-      Uint8List out = _scratch.length >= max ? _scratch : _scratch = Uint8List(max);
-      int o = 0;
-      p += 12;
-      if (b[p] == 0x20) p++;
-      out[o++] = 0x3a;
-      while (true) {
-        if (p >= n) return 0;
-        int c = b[p++];
-        if (c == 0x0a) break;
-        if (c != 0x0d) out[o++] = c;
-      }
-      if (o == 1) {
-        o = 0;
-      } else {
-        out[o++] = 0x0a;
-      }
-      bool whole = false;
-      while (true) {
-        if (p >= n) return 0;
-        int c = b[p];
-        if (c == 0x0d) {
-          if (p + 1 >= n) return 0;
-          p += 2;
-          whole = true;
-          break;
-        }
-        int start = o;
-        while (true) {
-          c = b[p++];
-          if (p >= n) return 0;
-          if (c == 0x3a) break;
-          if (c >= 0x41 && c <= 0x5a) c |= 0x20;
-          out[o++] = c;
-        }
-        int name = o - start;
-        out[o++] = 0x3a;
-        while (p < n && b[p] == 0x20) {
-          p++;
-        }
-        int value = o;
-        while (true) {
-          if (p >= n) return 0;
-          c = b[p++];
-          if (c == 0x0d) break;
-          out[o++] = c;
-        }
-        if (p >= n) return 0;
-        if (b[p++] != 0x0a) return -1;
-        // the few names that matter, by length first
-        if (name == 14 && _is(out, start, 'content-length')) {
-          int length = 0;
-          for (int i = value; i < o; i++) {
-            int digit = out[i] - 0x30;
-            if (digit < 0 || digit > 9) return -1;
-            length = length * 10 + digit;
-          }
-          if (o == value || (h.length >= 0 && h.length != length)) return -1;
-          h.length = length;
-        } else if (name == 17 && _is(out, start, 'transfer-encoding')) {
-          h.chunked = true;
-        } else if (name == 10 && _is(out, start, 'connection')) {
-          if (out[value] | 0x20 == 0x63) h.keep = false; // close
-        } else if (name == 16 && _is(out, start, 'content-encoding')) {
-          h.coded = req.flags & DoxHttpClient._decode != 0;
-        }
-        out[o++] = 0x0a;
-      }
-      if (!whole) return 0;
-      if (status < 200) continue; // 100 Continue, 103 Early Hints
-      h.lines = out.sublist(0, o);
-      if (h.chunked) h.length = -1;
-      if (status == 204 ||
-          status == 304 ||
-          req.flags & DoxHttpClient._headOnly != 0) {
-        h.length = 0;
-        h.chunked = false;
-      }
-      h.end = p;
-      return p;
-    }
-  }
-
-  Uint8List _scratch = Uint8List(4096);
-
-  static bool _is(Uint8List b, int at, String name) {
-    for (int i = 0; i < name.length; i++) {
-      if (b[at + i] != name.codeUnitAt(i)) return false;
+  static bool _same(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
     }
     return true;
   }
 
-  void _finish(
-    _DConn conn,
-    int status,
-    Uint8List lines,
-    Uint8List body,
-    bool keep,
-  ) {
-    _WholePending req = conn.req!;
-    conn
-      ..req = null
-      ..used = true
-      ..body = null
-      ..held = null
-      ..heldLen = 0;
-    if (keep) {
-      conn.idleSince = client._clock.elapsedMicroseconds;
-      conn.pool.idle.add(conn);
-    } else {
-      _drop(conn);
+  /// Sends [req] on an idle connection or on a new one, or lets it wait.
+  void _begin(_DPool pool, _Pending req) {
+    while (pool.idle.isNotEmpty) {
+      _DConn conn = pool.idle.removeLast();
+      // Read first. The server may have closed the connection, or sent
+      // bytes nobody asked for: they must not become the answer to this
+      // request.
+      if (c.recv(conn.fd, _one, 1) >= 0 || !c.isWait(c.errno())) {
+        _drop(conn);
+        continue;
+      }
+      _assign(conn, req);
+      _write(conn);
+      return;
     }
+    if (_maxPerHost == 0 || pool.count < _maxPerHost) {
+      _open(pool, req);
+    } else {
+      (pool.queue ??= Queue<_Pending>()).addLast(req);
+    }
+  }
+
+  void _assign(_DConn conn, _Pending req) {
+    req.conn = conn;
+    conn
+      ..req = req
+      ..out = req.request
+      ..outLen = req.request.length
+      ..sent = 0;
+    if (req.flags & DoxHttpClient._upload != 0) {
+      conn
+        ..wrote = 0
+        ..told = 0
+        ..framing = 0
+        ..aborted = false
+        ..more = true;
+    }
+  }
+
+  /// Starts the requests that wait for a connection to [pool], while there
+  /// is a free one. Drops a pool with nothing. Call it after each [_drop].
+  void _pump(_DPool pool) {
+    // a request that starts can end at once and come here again
+    if (pool.pumping || client._closed) return;
+    pool.pumping = true;
+    Queue<_Pending>? queue;
+    while (!client._closed &&
+        (queue = pool.queue) != null &&
+        queue!.isNotEmpty &&
+        (pool.idle.isNotEmpty ||
+            _maxPerHost == 0 ||
+            pool.count < _maxPerHost)) {
+      _begin(pool, queue.removeFirst());
+    }
+    pool.pumping = false;
+    if (pool.count == 0 && (queue == null || queue.isEmpty)) {
+      _pools.remove(pool.key);
+    }
+  }
+
+  // ---- connect ----
+
+  void _open(_DPool pool, _Pending req) {
+    _DConn conn = _DConn(pool);
+    pool.count++;
+    _connecting++;
+    _assign(conn, req);
+    int total = dialCount(
+      req.addresses.length,
+      req.index,
+      req.best,
+      req.bestTried,
+    );
+    req.sent = total;
+    if (total > 1) {
+      conn.race = _DRace(total);
+      return _dialNext(conn);
+    }
+    int slot = dialSlot(req.index, req.best, req.bestTried, 0);
+    int fd = _dial(conn, req.addresses[slot]);
+    if (fd < 0) return _lost(conn, _eConnect);
+    _own(conn, fd);
+  }
+
+  /// Starts a connect to [address]: the socket, or -1 when it failed at
+  /// once.
+  int _dial(_DConn conn, InternetAddress address) {
+    Uint8List raw = address.rawAddress;
+    if (raw.length != 4 && raw.length != 16) return -1;
+    int fd = c.socket(raw.length);
+    if (fd < 0) return -1;
+    conn.born = _turn;
+    // Windows does not tell of a connect that ended before
+    if (c.isWindows) _poller.set(fd, 0, pollIn | pollOut);
+    if (!c.connect(fd, raw, conn.pool.port)) {
+      _poller.remove(fd);
+      c.close(fd);
+      return -1;
+    }
+    if (!c.isWindows) _poller.set(fd, 0, pollIn | pollOut);
+    _conns[fd] = conn;
+    return fd;
+  }
+
+  /// [fd] is the socket of [conn] from now on.
+  void _own(_DConn conn, int fd) {
+    c.closer.attach(conn, c.token(fd), detach: conn);
+    conn
+      ..fd = fd
+      ..events = pollIn | pollOut;
+  }
+
+  void _close(int fd) {
+    _conns.remove(fd);
+    _poller.remove(fd);
+    c.close(fd);
+  }
+
+  /// Starts the next address of the race of [conn]. The request fails when
+  /// there is none and no other connect runs.
+  void _dialNext(_DConn conn) {
+    _DRace race = conn.race!;
+    _Pending req = conn.req!;
+    race.nextAt = _never;
+    while (race.next < race.total) {
+      int place = race.next++;
+      int slot = dialSlot(req.index, req.best, req.bestTried, place);
+      int fd = _dial(conn, req.addresses[slot]);
+      if (fd < 0) continue;
+      _DDial dial = _DDial(fd, place);
+      c.closer.attach(dial, c.token(fd), detach: dial);
+      race.dials.add(dial);
+      if (race.next < race.total) {
+        race.nextAt = client._clock.elapsedMicroseconds + _raceDelay;
+        _dueAt(race.nextAt);
+      }
+      return;
+    }
+    if (race.dials.isEmpty) _lost(conn, _eConnect | race.total << 8);
+  }
+
+  void _closeDial(_DDial dial) {
+    c.closer.detach(dial);
+    _close(dial.fd);
+  }
+
+  /// An event of the socket [fd] of a connection that connects.
+  void _dialed(_DConn conn, int fd, int events) {
+    int state = c.dial(fd, events & (pollErr | pollHup) != 0);
+    if (state == 0) return;
+    _DRace? race = conn.race;
+    if (race == null) {
+      if (state < 0) return _lost(conn, _eConnect);
+    } else {
+      int at = race.dials.indexWhere((_DDial dial) => dial.fd == fd);
+      if (at < 0) return;
+      _DDial dial = race.dials.removeAt(at);
+      if (state < 0) {
+        _closeDial(dial);
+        // any failure starts the next address at once
+        return _dialNext(conn);
+      }
+      c.closer.detach(dial);
+      _own(conn, fd);
+      for (_DDial other in race.dials) {
+        _closeDial(other);
+      }
+      conn
+        ..race = null
+        ..tried = race.next;
+      if (dial.place > 0) client._won(conn.req, dial.place);
+    }
+    conn.connecting = false;
+    _connecting--;
+    _write(conn);
+    // closed before one byte went out
+    if (conn.broken && conn.sent == 0 && !conn.closed) {
+      _lost(conn, _eConnect | conn.tried << 8);
+    }
+  }
+
+  // ---- send ----
+
+  /// Sends what is left of the request of [conn].
+  void _write(_DConn conn) {
+    _flush(conn);
+    _Pending? req = conn.req;
+    if (req != null && req.flags & DoxHttpClient._upload != 0) {
+      _progress(conn, req as _StreamPending);
+    }
+  }
+
+  void _flush(_DConn conn) {
+    int sent = conn.sent;
+    int start = sent;
+    int length = conn.outLen;
+    Uint8List out = conn.out;
+    while (sent < length && !conn.broken) {
+      int n = c.send(
+        conn.fd,
+        sent == 0 && length == out.length
+            ? out
+            : Uint8List.sublistView(out, sent, length),
+      );
+      if (n >= 0) {
+        sent += n;
+      } else {
+        int error = c.errno();
+        if (error == c.eIntr) continue;
+        if (error == c.eAgain) break;
+        // The server may have answered before it closed: the read gives the
+        // answer or the error.
+        conn.broken = true;
+        _soon();
+      }
+    }
+    conn.sent = sent;
+    conn.wrote += sent - start;
+    _want(conn, sent < length && !conn.broken ? pollIn | pollOut : pollIn);
+  }
+
+  void _want(_DConn conn, int events) {
+    if (conn.events == events) return;
+    _poller.set(conn.fd, conn.events, events);
+    conn.events = events;
+  }
+
+  /// Tells an upload how many bytes went out. The first call also says that
+  /// the connection works.
+  void _progress(_DConn conn, _StreamPending req) {
+    if (conn.wrote <= conn.told) return;
+    conn.told = conn.wrote;
+    if (req.deadline != 0) {
+      req.deadline = client._clock.elapsedMicroseconds + req.uploadWait;
+      _dueAt(req.deadline);
+    }
+    // the request counts the bytes it gave, not the chunk framing
+    int total = conn.wrote - conn.framing;
+    req.onProgress(total < 0 ? 0 : total);
+  }
+
+  /// The most bytes of one chunk.
+  static const int _chunkMax = 256 * 1024;
+
+  /// More bytes of the body of [req].
+  void body(_StreamPending req, Uint8List bytes) {
+    req.handed += bytes.length;
+    _DConn? conn = req.conn;
+    if (conn == null || !conn.more || conn.aborted || conn.broken) return;
+    if (req.flags & DoxHttpClient._chunked != 0) {
+      for (int at = 0; at < bytes.length; at += _chunkMax) {
+        int left = bytes.length - at;
+        int size = left < _chunkMax ? left : _chunkMax;
+        String line = '${size.toRadixString(16)}\r\n';
+        int head = line.length;
+        Uint8List chunk = Uint8List(head + size + 2)
+          ..setAll(0, line.codeUnits)
+          ..setRange(head, head + size, bytes, at)
+          ..[head + size] = 0x0d
+          ..[head + size + 1] = 0x0a;
+        conn.framing += head + 2;
+        _append(conn, chunk, false);
+      }
+    } else {
+      _append(conn, bytes, true);
+    }
+    _progress(conn, req);
+  }
+
+  /// Sends [bytes] after what waits. [borrowed]: the caller may change them
+  /// later, so what does not go out now is copied.
+  void _append(_DConn conn, Uint8List bytes, bool borrowed) {
+    int waits = conn.outLen - conn.sent;
+    if (waits == 0) {
+      conn
+        ..out = bytes
+        ..outLen = bytes.length
+        ..sent = 0;
+      _flush(conn);
+      if (conn.sent == conn.outLen) {
+        conn
+          ..out = _noLines
+          ..outLen = 0
+          ..sent = 0;
+      } else if (borrowed) {
+        conn
+          ..out = bytes.sublist(conn.sent)
+          ..outLen = bytes.length - conn.sent
+          ..sent = 0;
+      }
+      return;
+    }
+    int need = waits + bytes.length;
+    Uint8List out = conn.out;
+    if (conn.outLen + bytes.length > out.length) {
+      out = need * 2 <= out.length ? out : Uint8List(need * 2);
+      out.setRange(0, waits, conn.out, conn.sent);
+      conn
+        ..out = out
+        ..sent = 0
+        ..outLen = waits;
+    }
+    out.setRange(conn.outLen, conn.outLen + bytes.length, bytes);
+    conn.outLen += bytes.length;
+    _flush(conn);
+  }
+
+  /// The body of [req] is whole, or the caller stops it ([aborted]): then
+  /// the connection is not used again.
+  void endBody(_StreamPending req, bool aborted) {
+    _DConn? conn = req.conn;
+    if (conn == null || !conn.more) return;
+    conn.more = false;
+    if (aborted) {
+      conn
+        ..aborted = true
+        ..out = _noLines
+        ..outLen = 0
+        ..sent = 0;
+      if (!conn.connecting) _want(conn, conn.events & ~pollOut);
+    } else if (req.flags & DoxHttpClient._chunked != 0 && !conn.broken) {
+      conn.framing += 5;
+      _append(conn, Uint8List.fromList('0\r\n\r\n'.codeUnits), false);
+      _progress(conn, req);
+    }
+  }
+
+  // ---- the loop ----
+
+  void _arm() {
+    _armed = true;
+    _waker.arm(_poller);
+  }
+
+  @override
+  void onWake() {
+    _armed = false;
+    if (!_ticking) _tick();
+  }
+
+  /// A tick after a turn of the event loop. Not in the zone of the user.
+  void _soon() {
+    if (_ticking) return;
+    _ticking = true;
+    Zone.root.createTimer(Duration.zero, _tick);
+  }
+
+  void _tick() {
+    if (client._closed) return;
+    // no timer and no arm inside of a tick: it does one at its end
+    _ticking = true;
+    _turn++;
+    int n = 0;
+    try {
+      n = _poller.waitNow();
+      for (int i = 0; i < n; i++) {
+        int fd = _poller.fdAt(i);
+        _DConn? conn = _conns[fd];
+        if (conn == null || conn.born == _turn) continue;
+        int events = _poller.eventsAt(i);
+        if (conn.connecting) {
+          _dialed(conn, fd, events);
+        } else {
+          if (events & pollOut != 0 && conn.sent < conn.outLen) _write(conn);
+          if (events & ~pollOut != 0 && !conn.closed) _read(conn);
+        }
+      }
+      if (c.isWindows && _connecting > 0) _lookAtDials();
+      if (_touched.isNotEmpty) _giveParts();
+    } finally {
+      _ticking = false;
+      if (!client._closed) {
+        // more answers may wait: look again after a turn of the event loop
+        if (n > 0 && _busy > 0) {
+          _soon();
+        } else if (!_armed) {
+          _arm();
+        }
+      }
+    }
+  }
+
+  /// WSAPoll of an old Windows does not tell of a connect that failed.
+  void _lookAtDials() {
+    for (int fd in _conns.keys.toList()) {
+      _DConn? conn = _conns[fd];
+      if (conn != null && conn.connecting) _dialed(conn, fd, 0);
+    }
+  }
+
+  void _giveParts() {
+    List<_StreamPending> list = _touched.toList();
+    _touched.clear();
+    for (_StreamPending req in list) {
+      req.pump();
+    }
+  }
+
+  // ---- receive ----
+
+  void _read(_DConn conn) {
+    _Pending? req = conn.req;
+    Uint8List? body = conn.body;
+    if (body != null && conn.mode == _mLength) {
+      return _readBody(conn, body);
+    }
+    int room = _bufSize;
+    if (conn.mode != _mHead && req is _StreamPending) {
+      room = _high - (req.received - req.consumed);
+      if (room > _bufSize) room = _bufSize;
+      // The listener has enough: leave the bytes in the socket. [resume]
+      // goes on.
+      if (room <= 0) return _want(conn, 0);
+    }
+    Uint8List buf = _buf;
+    int n = c.recv(conn.fd, buf, room);
+    if (n <= 0) return _noBytes(conn, n);
+    if (req == null) {
+      // bytes with no request: the server is not in step
+      _drop(conn);
+      return _pump(conn.pool);
+    }
+    Uint8List? held = conn.held;
+    if (held != null) {
+      int total = conn.heldLen + n;
+      if (total > held.length) {
+        held = Uint8List(total * 2)..setRange(0, conn.heldLen, held);
+        conn.held = held;
+      }
+      held.setRange(conn.heldLen, total, buf);
+      buf = held;
+      n = total;
+    }
+    if (conn.mode == _mHead) {
+      _readHead(conn, req, buf, n);
+    } else {
+      _take(conn, req, buf, 0, n);
+    }
+  }
+
+  /// The body of a whole answer goes from the socket to its place.
+  void _readBody(_DConn conn, Uint8List body) {
+    int have = conn.bodyLen;
+    int n = c.recv(
+      conn.fd,
+      Uint8List.sublistView(body, have),
+      body.length - have,
+    );
+    if (n <= 0) return _noBytes(conn, n);
+    have += n;
+    conn.bodyLen = have;
+    if (have == conn.length) return _finish(conn, body, true);
+    if (have == body.length) {
+      int size = have * 2 < conn.length ? have * 2 : conn.length;
+      conn.body = Uint8List(size)..setRange(0, have, body);
+    }
+  }
+
+  /// A read gave no byte: nothing is there, or the connection ended.
+  void _noBytes(_DConn conn, int n) {
+    if (n < 0 && c.isWait(c.errno())) return;
+    _Pending? req = conn.req;
+    if (req != null && conn.mode == _mEnd && n == 0 && !conn.broken) {
+      if (req is _StreamPending) return _finishStream(conn, req, false);
+      return _finish(conn, _bodyOf(conn), false);
+    }
+    _lost(conn, _eClosed);
+  }
+
+  void _readHead(_DConn conn, _Pending req, Uint8List buf, int n) {
+    bool streamed = req.flags & DoxHttpClient._stream != 0;
+    AnswerHead head = _head;
+    int at = head.parse(
+      buf,
+      n,
+      req.flags & DoxHttpClient._headOnly != 0,
+      // a streamed body has its limit while it comes
+      streamed ? noLimit : _maxWhole,
+    );
+    if (at < 0) return _lost(conn, -at);
+    if (at == 0) return _hold(conn, buf, 0, n);
+    int length = head.length;
+    // A redirect is read for its `location`. An answer to a request that
+    // asks for its own codings, or for a part, stays as it is.
+    if (head.coded &&
+        length != 0 &&
+        req.flags & DoxHttpClient._decode != 0 &&
+        (head.status < 300 || head.status >= 400)) {
+      return _lost(conn, _eCoded);
+    }
+    // what comes after the head has no part in it
+    conn.held = null;
+    conn.keep = head.keep;
+    if (length < 0) {
+      if (head.chunked) {
+        conn.mode = _mChunked;
+        (conn.chunks ??= ChunkReader()).reset();
+      } else {
+        conn.mode = _mEnd;
+      }
+    }
+    if (req is _StreamPending) {
+      if (length > 0) {
+        conn
+          ..mode = _mLength
+          ..length = length;
+      }
+      // the timeout is for the head
+      req.deadline = 0;
+      req.onHead(head.status, head.lines);
+      // it may have stopped an upload: code of the user
+      if (conn.closed || !identical(conn.req, req)) return;
+      if (length == 0) return _finishStream(conn, req, at == n);
+      if (at < n) _take(conn, req, buf, at, n);
+      return;
+    }
+    conn
+      ..status = head.status
+      ..lines = head.lines;
+    if (length < 0) {
+      if (at < n) _take(conn, req, buf, at, n);
+      return;
+    }
+    int have = n - at;
+    if (have >= length) {
+      // Bytes after the answer are not ours: do not use the connection
+      // again.
+      return _finish(
+        conn,
+        length == 0 ? _noLines : buf.sublist(at, at + length),
+        have == length,
+      );
+    }
+    // the rest may be there: the next event reads it
+    int size = length < _firstBody ? length : _firstBody;
+    if (size <= have) size = length;
+    conn
+      ..mode = _mLength
+      ..length = length
+      ..body = (Uint8List(size)..setRange(0, have, buf, at))
+      ..bodyLen = have;
+  }
+
+  /// Keeps buf[from, n) until more bytes come.
+  void _hold(_DConn conn, Uint8List buf, int from, int n) {
+    if (from == n) {
+      conn.held = null;
+      return;
+    }
+    if (from > 0 || !identical(buf, conn.held)) {
+      conn.held = Uint8List((n - from) * 2)..setRange(0, n - from, buf, from);
+    }
+    conn.heldLen = n - from;
+  }
+
+  /// The bytes buf[p, n) are the next ones of the body.
+  void _take(_DConn conn, _Pending req, Uint8List buf, int p, int n) {
+    int end = n;
+    bool whole = false;
+    bool clean = true;
+    if (conn.mode == _mLength) {
+      int left = conn.length - conn.bodyLen;
+      if (n - p >= left) {
+        end = p + left;
+        whole = true;
+        clean = end == n;
+      }
+    } else if (conn.mode == _mChunked) {
+      ChunkReader chunks = conn.chunks!;
+      int max = req is _StreamPending ? noLimit : _maxWhole - conn.bodyLen;
+      int result = chunks.step(buf, p, n, max);
+      if (result < 0) return _lost(conn, -result);
+      end = chunks.end;
+      whole = result == 1;
+      clean = chunks.read == n;
+      if (!whole) _hold(conn, buf, chunks.read, n);
+    }
+    int size = end - p;
+    if (req is _StreamPending) {
+      conn.bodyLen += size;
+      if (conn.bodyLen > _maxStream) return _lost(conn, _eTooBig);
+      if (size > 0) {
+        req.received += size;
+        req.onPart(buf.sublist(p, end));
+        _touched.add(req);
+      }
+      if (whole) _finishStream(conn, req, clean);
+      return;
+    }
+    if (conn.bodyLen + size > _maxWhole) return _lost(conn, _eTooBig);
+    if (whole && conn.body == null) {
+      return _finish(conn, buf.sublist(p, end), clean);
+    }
+    Uint8List? body = conn.body;
+    int total = conn.bodyLen + size;
+    if (body == null || total > body.length) {
+      Uint8List grown = Uint8List(total < 8192 ? 16384 : total * 2);
+      if (body != null) grown.setRange(0, conn.bodyLen, body);
+      conn.body = body = grown;
+    }
+    body.setRange(conn.bodyLen, total, buf, p);
+    conn.bodyLen = total;
+    if (whole) _finish(conn, _bodyOf(conn), clean);
+  }
+
+  static Uint8List _bodyOf(_DConn conn) {
+    Uint8List? body = conn.body;
+    if (body == null) return _noLines;
+    return Uint8List.sublistView(body, 0, conn.bodyLen);
+  }
+
+  // ---- the end of a request ----
+
+  /// The whole answer of [conn] is there. [clean]: no byte came after it.
+  void _finish(_DConn conn, Uint8List body, bool clean) {
+    _WholePending req = conn.req! as _WholePending;
+    int status = conn.status;
+    Uint8List lines = conn.lines;
+    // The server may answer before it has the whole request (eg. 401 or 413
+    // for a big body). It then still waits for the other bytes, and would
+    // read the next request as those bytes.
+    _release(conn, clean && conn.keep && conn.sent == conn.outLen);
     _less();
     req.completer.complete(
       DoxHttpClientResponse._(req.url, status, lines, body)
@@ -579,73 +912,231 @@ class _DartEngine {
     );
   }
 
+  /// The streamed answer of [conn] is whole.
+  void _finishStream(_DConn conn, _StreamPending req, bool clean) {
+    req.onEnd();
+    _touched.add(req);
+    bool sent = conn.sent == conn.outLen && !conn.more && !conn.aborted;
+    _release(conn, clean && conn.keep && sent);
+    _less();
+  }
+
+  /// The request of [conn] is over. [again]: the next one can use it.
+  void _release(_DConn conn, bool again) {
+    conn.req!.conn = null;
+    _DPool pool = conn.pool;
+    conn
+      ..req = null
+      ..used = true
+      ..mode = _mHead
+      ..out = _noLines
+      ..outLen = 0
+      ..sent = 0
+      ..lines = _noLines
+      ..body = null
+      ..bodyLen = 0
+      ..held = null
+      ..heldLen = 0;
+    if (again && !conn.broken) {
+      int now = client._clock.elapsedMicroseconds;
+      conn.idleSince = now;
+      if (_idleTime > 0) _dueAt(now + _idleTime);
+      pool.idle.add(conn);
+      if (pool.queue == null) return;
+    } else {
+      _drop(conn);
+    }
+    _pump(pool);
+  }
+
+  /// One request less has no whole answer.
   void _less() {
     if (--_busy > 0) return;
-    _port.keepIsolateAlive = false;
+    _waker.busy(false);
     DoxHttpClient._busy.remove(client);
   }
 
-  /// The connection broke. Its request goes again when that is safe.
+  /// The request of [conn] failed with [error]. It goes again when the
+  /// connection was a kept one with no answer byte.
   void _lost(_DConn conn, int error) {
-    _WholePending? req = conn.req;
+    _Pending? req = conn.req;
     bool again =
-        error == 3 &&
-        conn.used &&
-        conn.held == null &&
-        conn.body == null &&
         req != null &&
-        req.flags & DoxHttpClient._again != 0;
-    conn.req = null;
+        error == _eClosed &&
+        conn.used &&
+        conn.mode == _mHead &&
+        conn.held == null &&
+        !req.retried &&
+        req.flags & DoxHttpClient._again != 0 &&
+        req.flags & DoxHttpClient._upload == 0;
+    _DPool pool = conn.pool;
     _drop(conn);
-    if (req == null) return;
-    if (again) return _open(conn.pool, req);
-    _done(req, error);
+    if (req != null) {
+      req.conn = null;
+      if (again) {
+        // first in the queue: it is older than each request there
+        req.retried = true;
+        (pool.queue ??= Queue<_Pending>()).addFirst(req);
+      } else {
+        _less();
+        client._failed(req, error);
+      }
+    }
+    _pump(pool);
   }
 
-  void _done(_WholePending req, int error) {
-    _less();
-    client._failed(req, error);
-  }
-
+  /// Closes [conn] and its connects. Call [_pump] after it.
   void _drop(_DConn conn) {
     if (conn.closed) return;
     conn.closed = true;
-    _conns.remove(conn.fd);
-    conn.pool.idle.remove(conn);
-    _cClose(conn.fd);
-  }
-
-  void _sweep(Timer timer) {
-    int now = client._clock.elapsedMicroseconds;
-    for (_DConn conn in _conns.values.toList()) {
-      _WholePending? req = conn.req;
-      if (req != null) {
-        if (req.deadline != 0 && now >= req.deadline) _lost(conn, 2);
-      } else if (now - conn.idleSince > 15000000) {
-        _drop(conn);
+    if (conn.connecting) _connecting--;
+    conn.pool.count--;
+    if (conn.req == null) conn.pool.idle.remove(conn);
+    conn.req = null;
+    _DRace? race = conn.race;
+    if (race != null) {
+      for (_DDial dial in race.dials) {
+        _closeDial(dial);
       }
+      conn.race = null;
     }
-    if (_conns.isEmpty) {
-      timer.cancel();
-      _sweeper = null;
+    if (conn.fd >= 0) {
+      c.closer.detach(conn);
+      _close(conn.fd);
     }
   }
 
-  void close() {
-    List<_DConn> all = _conns.values.toList();
-    for (_DConn conn in all) {
-      _WholePending? req = conn.req;
-      conn.req = null;
+  /// Forgets a streamed request and closes its connection.
+  void cancel(_StreamPending req) {
+    _DConn? conn = req.conn;
+    if (conn != null) {
+      req.conn = null;
       _drop(conn);
-      if (req != null) {
+      _less();
+      return _pump(conn.pool);
+    }
+    // it waits for a connection, or it is over
+    for (_DPool pool in _pools.values) {
+      if (pool.queue?.remove(req) ?? false) {
         _less();
-        client._fail(req, DoxHttpFailure.clientClosed);
+        return _pump(pool);
       }
     }
-    _sweeper?.cancel();
-    Uint8List one = Uint8List(8)..[0] = 1;
-    _cWrite(_stopFd, one.address, 8);
-    _cClose(_ep);
-    _port.close();
+  }
+
+  /// The listener of [req] took bytes: its connection reads again.
+  void resume(_StreamPending req) {
+    _DConn? conn = req.conn;
+    if (conn == null || conn.events != 0) return;
+    _want(conn, conn.sent < conn.outLen ? pollIn | pollOut : pollIn);
+    _soon();
+  }
+
+  // ---- the times ----
+
+  void _dueAt(int at) {
+    if (at >= _due) return;
+    _due = at;
+    _waker.due(at + _clockStart);
+  }
+
+  /// Fails the requests that are over their timeout, starts the next address
+  /// of a race and closes the connections that are idle for too long.
+  @override
+  void onDue() {
+    if (client._closed) return;
+    int now = client._clock.elapsedMicroseconds;
+    if (_due > now) {
+      // the time of another engine
+      if (_due != _never) _waker.due(_due + _clockStart);
+      return;
+    }
+    _due = _never;
+    // The queues first: a connection that closes below gives its place to a
+    // request that waits, and that one must not be over its timeout too.
+    List<_Pending> late = <_Pending>[];
+    for (_DPool pool in _pools.values) {
+      pool.queue?.removeWhere((_Pending req) {
+        if (!_isLate(req, now)) return false;
+        late.add(req);
+        return true;
+      });
+    }
+    for (_Pending req in late) {
+      _less();
+      client._failed(req, _eTimeout);
+      if (client._closed) return;
+    }
+    int next = _never;
+    for (_DConn conn in _conns.values.toList()) {
+      if (conn.closed) continue;
+      _Pending? req = conn.req;
+      if (req == null) {
+        if (_idleTime <= 0) continue;
+        int at = conn.idleSince + _idleTime;
+        if (at <= now) {
+          // a request may wait for the place of this connection
+          _drop(conn);
+          _pump(conn.pool);
+        } else {
+          // not one look for each connection
+          if (at < now + _sweepStep) {
+            at = now + (_idleTime < _sweepStep ? _idleTime : _sweepStep);
+          }
+          if (at < next) next = at;
+        }
+        continue;
+      }
+      if (_isLate(req, now)) {
+        _lost(conn, _eTimeout);
+        if (client._closed) return;
+        continue;
+      }
+      if (req.deadline != 0 && req.deadline < next) next = req.deadline;
+      _DRace? race = conn.race;
+      if (race != null) {
+        // this sets the next time of the race
+        if (race.nextAt <= now) {
+          _dialNext(conn);
+        } else if (race.nextAt < next) {
+          next = race.nextAt;
+        }
+      }
+    }
+    for (_DPool pool in _pools.values) {
+      for (_Pending req in pool.queue ?? const <_Pending>[]) {
+        if (req.deadline != 0 && req.deadline < next) next = req.deadline;
+      }
+    }
+    if (next != _never) _dueAt(next);
+  }
+
+  static bool _isLate(_Pending req, int now) =>
+      req.deadline != 0 && now >= req.deadline;
+
+  /// Closes all connections. The client is closed already. Its open requests
+  /// fail.
+  void close() {
+    _collected.detach(this);
+    List<_Pending> open = <_Pending>[
+      for (_DPool pool in _pools.values) ...?pool.queue,
+    ];
+    for (_DConn conn in _conns.values.toList()) {
+      _Pending? req = conn.req;
+      _drop(conn);
+      if (req == null) continue;
+      req.conn = null;
+      open.add(req);
+    }
+    _pools.clear();
+    _touched.clear();
+    if (_busy > 0) {
+      _busy = 1;
+      _less();
+    }
+    _waker.leave(_poller);
+    for (_Pending req in open) {
+      client._fail(req, DoxHttpFailure.clientClosed);
+    }
   }
 }
