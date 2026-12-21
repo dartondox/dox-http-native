@@ -131,8 +131,10 @@ abstract class DoxHttpBaseRequest {
   Future<DoxHttpClientStreamedResponse> send({DoxHttpClient? client}) async {
     if (client != null) return client.sendRequest(this);
     DoxHttpClient own = DoxHttpClient(timeout: Duration.zero);
+    // the timeout of the call that made this request
+    _stop?.future.then((_) => own.close()).ignore();
     try {
-      DoxHttpClientStreamedResponse res = await _sendWith(own);
+      DoxHttpClientStreamedResponse res = await _sendWith(own, oneOff: true);
       return DoxHttpClientStreamedResponse._withHead(
         res,
         _ClosingBody(res.body, own).stream,
@@ -143,8 +145,12 @@ abstract class DoxHttpBaseRequest {
     }
   }
 
-  /// Sends the request on the network with [client].
-  Future<DoxHttpClientStreamedResponse> _sendWith(DoxHttpClient client) async {
+  /// Sends the request on the network with [client]. A [oneOff] client has
+  /// no timeout, so the timer of the call must go on.
+  Future<DoxHttpClientStreamedResponse> _sendWith(
+    DoxHttpClient client, {
+    bool oneOff = false,
+  }) async {
     int? length = contentLength;
     Stream<List<int>> body = finalize();
     try {
@@ -165,7 +171,7 @@ abstract class DoxHttpBaseRequest {
       DoxHttpBaseRequest self = this;
       if (_stop != null && self is DoxHttpRequest) {
         DoxHttpClientResponse res;
-        _call?.pause();
+        if (!oneOff) _call?.pause();
         try {
           res = await client.send(
             method,
@@ -177,7 +183,7 @@ abstract class DoxHttpBaseRequest {
             maxRedirects: _maxRedirects,
           );
         } finally {
-          _call?.resume();
+          if (!oneOff) _call?.resume();
         }
         return DoxHttpClientStreamedResponse._withHead(
           res,

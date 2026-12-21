@@ -32,6 +32,19 @@ class HeaderClient extends DoxHttpBaseClient {
   void close() => inner.close();
 }
 
+/// A wrapper that sends each request with a client of its own.
+class OneOffClient extends DoxHttpBaseClient {
+  @override
+  Duration get timeout => const Duration(milliseconds: 300);
+
+  @override
+  Future<DoxHttpClientStreamedResponse> sendRequest(
+    DoxHttpBaseRequest request,
+  ) {
+    return request.send();
+  }
+}
+
 /// A wrapper that builds a new request, like the retry client of
 /// package:http does.
 class CopyClient extends DoxHttpBaseClient {
@@ -563,6 +576,36 @@ void main() {
         req.send(client: client),
         failsWith(DoxHttpFailure.timeout),
       );
+    });
+  });
+
+  group('the timeout with a wrapper that has no inner client', () {
+    test('stops the one-off client', () async {
+      ServerSocket raw = await ServerSocket.bind('127.0.0.1', 0);
+      addTearDown(raw.close);
+      Completer<void> closed = Completer<void>();
+      raw.listen((Socket socket) {
+        // never answers
+        socket.listen(
+          null,
+          onDone: closed.complete,
+          onError: (Object _) => closed.complete(),
+          cancelOnError: true,
+        );
+      });
+      await expectLater(
+        OneOffClient()
+            .get(Uri.parse('http://127.0.0.1:${raw.port}/'))
+            .timeout(const Duration(seconds: 5)),
+        throwsA(
+          isA<DoxHttpClientException>().having(
+            (DoxHttpClientException e) => e.failure,
+            'failure',
+            DoxHttpFailure.timeout,
+          ),
+        ),
+      );
+      await closed.future.timeout(const Duration(seconds: 5));
     });
   });
 

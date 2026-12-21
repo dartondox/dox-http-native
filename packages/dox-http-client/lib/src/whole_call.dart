@@ -86,7 +86,9 @@ class _WholeCall {
       StackTrace.current,
     );
     // Both close the connection: the first one after the head, the second
-    // one also before it, for a request with this `abortTrigger`.
+    // one also before it, for a new request with this `abortTrigger`. The
+    // request of the call itself, sent with another client, ends at the
+    // timeout of that send.
     _sub?.cancel().ignore();
     Completer<void>? stop = _request._stop;
     if (stop != null && !stop.isCompleted) stop.complete();
