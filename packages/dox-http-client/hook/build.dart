@@ -42,7 +42,7 @@ const Map<String, String> _sha256 = <String, String>{
   'dox_http_client-macos-x64.dylib':
       '2e7aee1342c02f41a89fad3b0d3383c79bd3c8d770c68a17ed1191dab410f2a9',
   'dox_http_client-windows-x64.dll':
-      'ed3d960facaaf849264d1dd636e2fdd4ee9bed227252c17e5501dc6b31d7a5fa',
+      '689c3eea5e5ab5d2429c63f86881a3363b62cf900dde149f01c50538f355d767',
 };
 
 void main(List<String> args) async {
