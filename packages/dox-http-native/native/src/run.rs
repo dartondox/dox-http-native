@@ -5894,6 +5894,16 @@ pub mod fuzz {
             if super::bad_line_bytes(&s[p..p + used - 2]) {
                 return None;
             }
+            // spaces after the size are bad when no extension follows
+            let size_end = |c: &u8| !c.is_ascii_hexdigit();
+            let line = &s[p..p + used - 2];
+            let tail = line
+                .iter()
+                .position(size_end)
+                .map_or(&b""[..], |i| &line[i..]);
+            if !tail.is_empty() && ows(tail).is_empty() {
+                return None;
+            }
             p += used;
             if size == 0 {
                 // no trailer: an empty line. Else lines up to an empty one.
