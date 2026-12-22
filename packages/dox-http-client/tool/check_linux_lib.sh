@@ -3,8 +3,8 @@
 #
 #   tool/check_linux_lib.sh <library> <glibc floor, eg. 2.34>
 #
-# 1. The library must not need libgcc_s. A `FROM scratch` Docker image with
-#    only the Dart `/runtime/` files does not have it.
+# 1. The library must not need libgcc_s or libstdc++. A `FROM scratch`
+#    Docker image with only the Dart `/runtime/` files has neither.
 # 2. The library must not need a glibc newer than the floor.
 set -euo pipefail
 
@@ -13,8 +13,8 @@ floor=$2
 
 needed=$(readelf -d "$lib" | grep NEEDED)
 echo "$needed"
-if grep -q libgcc_s <<<"$needed"; then
-  echo "::error::$lib needs libgcc_s"
+if grep -qE 'libgcc_s|libstdc\+\+' <<<"$needed"; then
+  echo "::error::$lib needs libgcc_s or libstdc++"
   exit 1
 fi
 

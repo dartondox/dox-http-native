@@ -225,8 +225,10 @@ jobs:
           command -v openssl
           dart test --concurrency=1
 
-  # The Dart engine of the client on each OS. It does not have HTTPS and
-  # decoded bodies yet, so the tests with these words in the name are out.
+  # The Dart engine of the client on each OS, with its library (libdox_client,
+  # tool/build_native.sh). The library is built when a file of it changed, and
+  # is in the cache for the other runs. The Dart engine does not have HTTP/2
+  # yet, so http2_test.dart is out.
   test-client-dart:
     needs: changes
     if: needs.changes.outputs.client == 'true'
@@ -235,7 +237,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # with no cache, BoringSSL takes some minutes to build
+    timeout-minutes: 30
+    defaults:
+      run:
+        # also on Windows (Git Bash)
+        shell: bash
+        working-directory: packages/dox-http-client
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -243,18 +251,45 @@ jobs:
       - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
         with:
           sdk: stable
+      - name: Library cache
+        id: library
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/dox-http-client/build/native
+          key: libdox_client-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/dox-http-client/tool/build_native.*', 'packages/dox-http-client/tool/native/**') }}
+      - name: Install the build tools
+        if: steps.library.outputs.cache-hit != 'true'
+        run: &client_build_tools |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # cmake and MSVC are on the runner; BoringSSL needs NASM
+            choco install nasm ninja -y --no-progress
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          elif [ "$RUNNER_OS" = macOS ]; then
+            brew install ninja
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq cmake ninja-build
+          fi
+      - name: Build the library
+        if: steps.library.outputs.cache-hit != 'true'
+        run: &client_build |
+          if [ "$RUNNER_OS" = Windows ]; then
+            pwsh -NoProfile -File tool/build_native.ps1 build/native
+          else
+            tool/build_native.sh build/native
+          fi
       - run: dart pub get
+      # the HTTPS tests make their certificates with openssl
       - name: Dart tests
-        shell: bash
-        working-directory: packages/dox-http-client
         env:
           DOX_ENGINE: dart
-        run: >-
-          dart test --concurrency=1 -n '^(?!.*(https|gzip|decoded|PEM|certificate))'
-          test/answer_test.dart test/edge_test.dart test/client_test.dart
-          test/http_conformance_test.dart test/http_package_test.dart
-          test/parity_test.dart test/request_test.dart
-          test/request_headers_test.dart test/request_listener_test.dart
+        run: |
+          command -v openssl
+          files=()
+          for f in test/*_test.dart; do
+            [ "$f" = test/http2_test.dart ] || files+=("$f")
+          done
+          dart test --concurrency=1 "${files[@]}"
 
   # HTTP/2 conformance: h2spec (strict) against a small Dart server with
   # `http2: true` (tool/h2spec_server.dart). All tests must pass but one:
@@ -418,3 +453,48 @@ jobs:
         with:
           name: ${{ format(matrix.platform.asset, matrix.package) }}
           path: dist/${{ format(matrix.platform.asset, matrix.package) }}
+
+  # libdox_client, the library of the Dart engine of dox_http_client, for the
+  # same 5 targets and at the same times as `build`.
+  build-client-c:
+    if: github.event_name == 'push' && !inputs.package || inputs.package == 'dox_http_client'
+    needs: [lint, test-client, test-client-dart]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { os: macos-latest, arch: arm64, file: libdox_client.dylib, asset: dox_http_client-c-macos-arm64.dylib }
+          - { os: macos-latest, arch: x86_64, file: libdox_client.dylib, asset: dox_http_client-c-macos-x64.dylib }
+          - { os: ubuntu-22.04, file: libdox_client.so, asset: dox_http_client-c-linux-x64.so }
+          - { os: ubuntu-22.04-arm, file: libdox_client.so, asset: dox_http_client-c-linux-arm64.so }
+          - { os: windows-latest, file: dox_client.dll, asset: dox_http_client-c-windows-x64.dll }
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/dox-http-client
+    env:
+      ARCH: ${{ matrix.platform.arch }}
+      FILE: ${{ matrix.platform.file }}
+      ASSET: ${{ matrix.platform.asset }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build tools
+        run: *client_build_tools
+      - name: Build the library
+        run: *client_build
+      - name: Check
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            tool/check_linux_lib.sh "build/native/$FILE" "$GLIBC"
+          fi
+          mkdir -p dist
+          cp "build/native/$FILE" "dist/$ASSET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform.asset }}
+          path: packages/dox-http-client/dist/${{ matrix.platform.asset }}
+          if-no-files-found: error
