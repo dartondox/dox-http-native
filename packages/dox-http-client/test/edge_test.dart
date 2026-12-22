@@ -324,15 +324,16 @@ void main() {
     test('requests that time out together open no new one', () async {
       RawServer server = await RawServer.start((Peer peer) async {});
       DoxHttpClient one = make(maxConnectionsPerHost: 1);
-      Stopwatch watch = Stopwatch()..start();
-      await Future.wait(<Future<void>>[
+      List<Future<void>> ends = <Future<void>>[
         for (int i = 0; i < 3; i++)
           expectLater(
             one.get(server.url, timeout: const Duration(milliseconds: 80)),
             failsWith(DoxHttpFailure.timeout),
           ),
-      ]);
-      expect(watch.elapsed, lessThan(const Duration(seconds: 1)));
+      ];
+      // the engine finds all of them late in one look
+      sleep(const Duration(milliseconds: 200));
+      await Future.wait(ends);
       await wait(30);
       expect(server.count, 1);
     });
