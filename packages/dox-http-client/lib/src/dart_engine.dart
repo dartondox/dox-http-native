@@ -549,10 +549,11 @@ class _DartEngine implements Wakeable {
     String host = conn.pool.host!;
     InternetAddress? ip = InternetAddress.tryParse(host);
     Tls? tls = Tls.create(
-      _context ??= TlsContext.create(_noLines)!,
+      _context ??= TlsContext.create(_noLines, false)!,
       conn.fd,
       ip?.rawAddress ?? utf8.encode(host),
       ip != null,
+      conn.pool.port,
     );
     if (tls == null) return _lost(conn, _eTls);
     conn
@@ -565,12 +566,12 @@ class _DartEngine implements Wakeable {
   /// certificate is good.
   void _shake(_DConn conn) {
     Tls tls = conn.tls!;
-    switch (tls.handshake()) {
-      case 1:
+    int result = tls.handshake();
+    switch (result) {
+      case > 0:
         conn.shaking = false;
         _write(conn);
-        // records may have come with the end of the handshake
-        if (!conn.closed) _look(conn);
+        if (result & Tls.held != 0 && !conn.closed) _look(conn);
       case TlsResult.wait:
         _want(conn, tls.waits ? pollIn | pollOut : pollIn);
       case TlsResult.failed:

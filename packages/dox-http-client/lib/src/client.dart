@@ -639,7 +639,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       TlsContext? tls;
       // with no library an https:// request says so
       if (pem.isNotEmpty && hasNative) {
-        tls = TlsContext.create(pem);
+        tls = TlsContext.create(pem, false);
         if (tls == null) {
           throw ArgumentError.value(
             trustedCertificates,

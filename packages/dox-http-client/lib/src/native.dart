@@ -11,7 +11,7 @@ import 'dart:ffi';
 import 'dart:typed_data';
 
 /// Must match `doxc_version` in tool/native/dox_client.cc.
-const int nativeVersion = 1;
+const int nativeVersion = 2;
 
 /// Whether the library is there. All its names start with `doxc_`, so they
 /// are never found in another library.
@@ -55,16 +55,19 @@ abstract final class TlsResult {
   static const int unreached = -5;
 }
 
-/// The TLS setup of a client: the certificates it trusts.
+/// The TLS setup of a client: the certificates it trusts, and the sessions
+/// that its servers gave. With a session the next handshake with the same name
+/// and port is short: the certificate was checked in the first one.
 final class TlsContext implements Finalizable {
   TlsContext._(this._ptr) {
     _free.attach(this, _ptr, detach: this);
   }
 
   /// Trusts the roots of Mozilla and the certificates in [pem]. Null: [pem]
-  /// has text that is not certificates.
-  static TlsContext? create(Uint8List pem) {
-    Pointer<Void> ptr = _contextNew(pem.address, pem.length);
+  /// has text that is not certificates. With [http2] the server can choose
+  /// HTTP/2.
+  static TlsContext? create(Uint8List pem, bool http2) {
+    Pointer<Void> ptr = _contextNew(pem.address, pem.length, http2 ? 1 : 0);
     return ptr == nullptr ? null : TlsContext._(ptr);
   }
 
@@ -89,13 +92,20 @@ final class Tls implements Finalizable {
 
   /// The certificate must be for [name]: a DNS name as ASCII, or, with [ip],
   /// the bytes of an address. Null: it can not be the name of a certificate.
-  static Tls? create(TlsContext context, int fd, Uint8List name, bool ip) {
+  static Tls? create(
+    TlsContext context,
+    int fd,
+    Uint8List name,
+    bool ip,
+    int port,
+  ) {
     Pointer<Void> ptr = _tlsNew(
       context._ptr,
       fd,
       name.address,
       name.length,
       ip ? 1 : 0,
+      port,
     );
     return ptr == nullptr ? null : Tls._(ptr);
   }
@@ -106,8 +116,17 @@ final class Tls implements Finalizable {
 
   final Pointer<Void> _ptr;
 
-  /// 1 when it is done and the certificate is good, else a [TlsResult].
+  /// Over 0 when it is done and the certificate is good, else a [TlsResult].
+  /// Then [write] must come next: the last bytes of the handshake go with it.
   int handshake() => _tlsHandshake(_ptr);
+
+  /// In the result of [handshake]: the server chose HTTP/2, and bytes came
+  /// after the handshake (no event says it).
+  static const int h2 = 2;
+  static const int held = 4;
+
+  /// The handshake used a session. For the tests.
+  bool get resumed => _tlsResumed(_ptr) != 0;
 
   /// Reads into buf[from, from + n): the count, or a [TlsResult]. [raw] is for
   /// the records, only during the call. See [more].
@@ -216,17 +235,24 @@ external int _version();
 external int nativeRootCount();
 
 /// The first call of the process parses the roots.
-@Native<Pointer<Void> Function(Pointer<Uint8>, Int64)>(
+@Native<Pointer<Void> Function(Pointer<Uint8>, Int64, Int32)>(
   symbol: 'doxc_context_new',
   isLeaf: true,
 )
-external Pointer<Void> _contextNew(Pointer<Uint8> pem, int length);
+external Pointer<Void> _contextNew(Pointer<Uint8> pem, int length, int http2);
 
 @Native<Void Function(Pointer<Void>)>(symbol: 'doxc_context_free')
 external void _contextFree(Pointer<Void> context);
 
 @Native<
-  Pointer<Void> Function(Pointer<Void>, Int64, Pointer<Uint8>, Int64, Int32)
+  Pointer<Void> Function(
+    Pointer<Void>,
+    Int64,
+    Pointer<Uint8>,
+    Int64,
+    Int32,
+    Int32,
+  )
 >(symbol: 'doxc_tls_new', isLeaf: true)
 external Pointer<Void> _tlsNew(
   Pointer<Void> context,
@@ -234,11 +260,15 @@ external Pointer<Void> _tlsNew(
   Pointer<Uint8> name,
   int length,
   int ip,
+  int port,
 );
 
 /// Not a leaf call: a signature and a chain of certificates take their time.
 @Native<Int32 Function(Pointer<Void>)>(symbol: 'doxc_tls_handshake')
 external int _tlsHandshake(Pointer<Void> tls);
+
+@Native<Int32 Function(Pointer<Void>)>(symbol: 'doxc_tls_resumed', isLeaf: true)
+external int _tlsResumed(Pointer<Void> tls);
 
 @Native<
   Int64 Function(Pointer<Void>, Pointer<Uint8>, Int64, Pointer<Uint8>, Int64)

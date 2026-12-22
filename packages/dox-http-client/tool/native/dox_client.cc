@@ -6,13 +6,16 @@
 // another library of the process with its own BoringSSL or zlib can not use
 // these ones, and this library can not use those.
 //
-// Threads: a doxc_tls or doxc_decoder is used by one thread at a time. A
-// SSL_CTX is shared by all isolates.
+// Threads: a doxc_context, doxc_tls or doxc_decoder is used by one thread at a
+// time. A SSL_CTX is shared by all isolates. A finalizer can run on another
+// thread, so the count of a doxc_context is atomic.
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <atomic>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -34,7 +37,7 @@
 #include <zlib-ng.h>
 
 /// Must match `nativeVersion` in lib/src/native.dart.
-EXPORT int32_t doxc_version() { return 1; }
+EXPORT int32_t doxc_version() { return 2; }
 
 // ---- the root certificates ----
 
@@ -137,6 +140,8 @@ static int Verify(X509_STORE_CTX *store, void *) {
   return 1;
 }
 
+static int NewSession(SSL *ssl, SSL_SESSION *session);
+
 static SSL_CTX *NewContext(const uint8_t *pem, int64_t n) {
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
   if (ctx == nullptr) return nullptr;
@@ -189,6 +194,10 @@ static SSL_CTX *NewContext(const uint8_t *pem, int64_t n) {
            ctx, kSignatures, sizeof(kSignatures) / sizeof(kSignatures[0])) &&
        SSL_CTX_set1_group_ids(ctx, kGroups,
                               sizeof(kGroups) / sizeof(kGroups[0]));
+  // each client keeps the sessions of its own connections, see Keep
+  SSL_CTX_set_session_cache_mode(
+      ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+  SSL_CTX_sess_set_new_cb(ctx, NewSession);
   // 0 is success
   static const uint8_t kAlpn[] = "\x08http/1.1";
   ok = ok && SSL_CTX_set_alpn_protos(ctx, kAlpn, sizeof(kAlpn) - 1) == 0;
@@ -198,19 +207,117 @@ static SSL_CTX *NewContext(const uint8_t *pem, int64_t n) {
   return nullptr;
 }
 
-/// The TLS setup of a client that trusts the roots of Mozilla and the
-/// certificates in pem[0, n). nullptr when those are not correct PEM. Free it
-/// with doxc_context_free; the connections of it can live longer.
-EXPORT SSL_CTX *doxc_context_new(const uint8_t *pem, int64_t n) {
-  if (n > 0) return NewContext(pem, n);
-  // the same one for each client with no certificates of its own
-  static SSL_CTX *common = NewContext(nullptr, 0);
-  if (common != nullptr) SSL_CTX_up_ref(common);
-  return common;
+/// A session that a server gave, to make the next handshake with it short.
+struct Kept {
+  SSL_SESSION *session;
+  // the name or address that the certificate was checked for, and the port
+  // (with bit 16 for an address)
+  uint8_t *name;
+  size_t length;
+  int32_t port;
+};
+
+/// Most sessions of a client, and of one server in it.
+static const int kKeptMax = 128;
+static const int kKeptOfOne = 8;
+
+/// The TLS setup of one client.
+struct doxc_context {
+  // the client, and each of its connections: a connection can live longer
+  std::atomic<int> users;
+  SSL_CTX *ctx;
+  bool http2;
+  // the oldest first
+  Kept kept[kKeptMax];
+  int count;
+};
+
+static void Forget(doxc_context *c, int at) {
+  SSL_SESSION_free(c->kept[at].session);
+  free(c->kept[at].name);
+  c->count--;
+  memmove(c->kept + at, c->kept + at + 1,
+          static_cast<size_t>(c->count - at) * sizeof(Kept));
 }
 
-EXPORT void doxc_context_free(void *ctx) {
-  SSL_CTX_free(static_cast<SSL_CTX *>(ctx));
+static bool IsFor(const Kept &kept, const uint8_t *name, size_t n,
+                  int32_t port) {
+  return kept.port == port && kept.length == n &&
+         memcmp(kept.name, name, n) == 0;
+}
+
+/// Takes `session` over.
+static void Keep(doxc_context *c, SSL_SESSION *session, const uint8_t *name,
+                 size_t n, int32_t port) {
+  int same = 0, oldest = -1;
+  for (int i = 0; i < c->count; i++) {
+    if (!IsFor(c->kept[i], name, n, port)) continue;
+    if (oldest < 0) oldest = i;
+    same++;
+  }
+  if (same >= kKeptOfOne) {
+    Forget(c, oldest);
+  } else if (c->count == kKeptMax) {
+    Forget(c, 0);
+  }
+  uint8_t *copy = static_cast<uint8_t *>(malloc(n));
+  if (copy == nullptr) {
+    SSL_SESSION_free(session);
+    return;
+  }
+  memcpy(copy, name, n);
+  c->kept[c->count++] = {session, copy, n, port};
+}
+
+/// The newest session for the server, or nullptr. The caller frees it.
+static SSL_SESSION *Take(doxc_context *c, const uint8_t *name, size_t n,
+                         int32_t port) {
+  for (int i = c->count - 1; i >= 0; i--) {
+    if (!IsFor(c->kept[i], name, n, port)) continue;
+    SSL_SESSION *session = c->kept[i].session;
+    SSL_SESSION_up_ref(session);
+    // one of TLS 1.3 is used once: else who sees it 2 times knows that both
+    // connections are of the same client
+    if (SSL_SESSION_should_be_single_use(session)) Forget(c, i);
+    return session;
+  }
+  return nullptr;
+}
+
+/// The TLS setup of a client that trusts the roots of Mozilla and the
+/// certificates in pem[0, n). With `http2` it offers h2 too. nullptr when
+/// those are not correct PEM. Free it with doxc_context_free; the connections
+/// of it can live longer.
+EXPORT doxc_context *doxc_context_new(const uint8_t *pem, int64_t n,
+                                      int32_t http2) {
+  SSL_CTX *ctx;
+  if (n > 0) {
+    ctx = NewContext(pem, n);
+  } else {
+    // the same one for each client with no certificates of its own
+    static SSL_CTX *common = NewContext(nullptr, 0);
+    ctx = common;
+    if (ctx != nullptr) SSL_CTX_up_ref(ctx);
+  }
+  if (ctx == nullptr) return nullptr;
+  void *memory = calloc(1, sizeof(doxc_context));
+  if (memory == nullptr) {
+    SSL_CTX_free(ctx);
+    return nullptr;
+  }
+  doxc_context *c = static_cast<doxc_context *>(memory);
+  c->users = 1;
+  c->ctx = ctx;
+  c->http2 = http2 != 0;
+  return c;
+}
+
+EXPORT void doxc_context_free(void *p) {
+  doxc_context *c = static_cast<doxc_context *>(p);
+  if (--c->users > 0) return;
+  while (c->count > 0) Forget(c, c->count - 1);
+  SSL_CTX_free(c->ctx);
+  free(c);
 }
 
 // ---- TLS connections ----
@@ -244,12 +351,21 @@ static const int kWriteStep = 64 * 1024;
 
 struct doxc_tls {
   SSL *ssl;
+  doxc_context *context;
   int64_t fd;
+  // the server, as in Kept
+  uint8_t name[256];
+  size_t name_length;
+  int32_t port;
   // the handshake is done and the certificate is checked
   bool ready;
   bool eof;
   bool broken;
   bool sent_any;
+  // a send failed. What the server sent before can still be read.
+  bool mute;
+  // the last records of the handshake wait for the first data
+  bool corked;
 
   // Records for BoringSSL: in[in_at, in_end). They are in `raw`, memory of
   // the running call, or in `held` from the call before.
@@ -436,12 +552,27 @@ static int Why(doxc_tls *t, int rc) {
   return t->eof && t->in_at == t->in_end ? kCut : kFailed;
 }
 
-/// A TLS connection on the socket `fd` that is connected. The certificate
-/// must be for `name` (n bytes: a DNS name), or, with `is_ip`, for the IP
+/// BoringSSL calls it for each session that the server gives, after the check
+/// of the certificate. 1: it is ours now.
+static int NewSession(SSL *ssl, SSL_SESSION *session) {
+  doxc_tls *t = static_cast<doxc_tls *>(SSL_get_app_data(ssl));
+  if (t == nullptr || SSL_get_verify_result(ssl) != X509_V_OK ||
+      !SSL_SESSION_is_resumable(session)) {
+    return 0;
+  }
+  Keep(t->context, session, t->name, t->name_length, t->port);
+  return 1;
+}
+
+/// A TLS connection on the socket `fd` that is connected to `port`. The
+/// certificate must be for `name` (n bytes: a DNS name), or, with `is_ip`, for the IP
 /// address in `name` (4 or 16 bytes). nullptr when the name can not be one of
-/// a certificate.
-EXPORT doxc_tls *doxc_tls_new(SSL_CTX *ctx, int64_t fd, const uint8_t *name,
-                              int64_t n, int32_t is_ip) {
+/// a certificate. With a session of this server from before, the handshake is
+/// short. The server can refuse the session: then it is a full one, with the
+/// full check.
+EXPORT doxc_tls *doxc_tls_new(doxc_context *context, int64_t fd,
+                              const uint8_t *name, int64_t n, int32_t is_ip,
+                              int32_t port) {
   char host[256];
   if (is_ip) {
     if (n != 4 && n != 16) return nullptr;
@@ -455,14 +586,19 @@ EXPORT doxc_tls *doxc_tls_new(SSL_CTX *ctx, int64_t fd, const uint8_t *name,
                 (c >= '0' && c <= '9') || c == '-' || c == '_' ||
                 (c == '.' && i > 0 && name[i - 1] != '.');
       if (!ok) return nullptr;
-      host[i] = static_cast<char>(c);
+      host[i] = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
     }
     host[n] = 0;
   }
   doxc_tls *t = static_cast<doxc_tls *>(calloc(1, sizeof(doxc_tls)));
   if (t == nullptr) return nullptr;
   t->fd = fd;
-  t->ssl = SSL_new(ctx);
+  // the bytes of an address can be a name too: they must not be mixed
+  t->port = is_ip ? port | 1 << 16 : port;
+  t->name_length = static_cast<size_t>(n);
+  memcpy(t->name, is_ip ? name : reinterpret_cast<uint8_t *>(host),
+         t->name_length);
+  t->ssl = SSL_new(context->ctx);
   BIO *bio = BIO_new(Method());
   bool ok = t->ssl != nullptr && bio != nullptr;
   if (ok) {
@@ -475,6 +611,10 @@ EXPORT doxc_tls *doxc_tls_new(SSL_CTX *ctx, int64_t fd, const uint8_t *name,
                                              static_cast<size_t>(n)) == 1 &&
                      SSL_set_tlsext_host_name(t->ssl, host) == 1;
   }
+  static const uint8_t kAlpn[] = "\x02h2\x08http/1.1";
+  ok = ok && SSL_set_app_data(t->ssl, t) == 1 &&
+       (!context->http2 ||
+        SSL_set_alpn_protos(t->ssl, kAlpn, sizeof(kAlpn) - 1) == 0);
   if (!ok) {
     BIO_free(bio);
     SSL_free(t->ssl);
@@ -486,29 +626,53 @@ EXPORT doxc_tls *doxc_tls_new(SSL_CTX *ctx, int64_t fd, const uint8_t *name,
   BIO_set_init(bio, 1);
   SSL_set_bio(t->ssl, bio, bio);
   SSL_set_connect_state(t->ssl);
+  t->context = context;
+  context->users++;
+  SSL_SESSION *session = Take(context, t->name, t->name_length, t->port);
+  if (session != nullptr) {
+    SSL_set_session(t->ssl, session);
+    SSL_SESSION_free(session);
+  }
   return t;
 }
 
-/// Goes on with the handshake: 1 when it is done and the certificate is
-/// good, else kWait or why it failed.
+/// Set in the result of doxc_tls_handshake when it is done: the server took
+/// h2, and records after the handshake came already (no event comes for them).
+enum { kDone = 1, kDoneH2 = 2, kDoneHeld = 4 };
+
+/// Goes on with the handshake: kDone and more when it is done and the
+/// certificate is good, else kWait or why it failed. Its last records go out
+/// with the first doxc_tls_write.
 EXPORT int32_t doxc_tls_handshake(doxc_tls *t) {
   uint8_t raw[16 * 1024];
   Begin(t, raw, sizeof(raw));
   int rc = SSL_do_handshake(t->ssl);
-  int result = rc == 1 ? 1 : Why(t, rc);
-  if (result == 1 && SSL_get_verify_result(t->ssl) != X509_V_OK) {
+  int result = rc == 1 ? kDone : Why(t, rc);
+  if (result == kDone && SSL_get_verify_result(t->ssl) != X509_V_OK) {
     result = kFailed;
   }
+  t->ready = t->corked = result == kDone;
   // also the alert that says why it failed
-  if (!Flush(t)) {
+  if (!t->ready && !Flush(t)) {
     t->broken = true;
-    if (result == 1 || result == kWait) result = kBroken;
+    if (result == kWait) result = kBroken;
   }
   End(t);
   if (result == kClosed) result = kCut;
   if (result == kBroken && !t->sent_any) result = kUnreached;
-  t->ready = result == 1;
+  if (t->ready) {
+    const uint8_t *protocol;
+    unsigned length;
+    SSL_get0_alpn_selected(t->ssl, &protocol, &length);
+    if (length == 2) result |= kDoneH2;
+    if (t->held != nullptr) result |= kDoneHeld;
+  }
   return result;
+}
+
+/// 1 when the handshake was a short one, with a session. For the tests.
+EXPORT int32_t doxc_tls_resumed(const doxc_tls *t) {
+  return SSL_session_reused(t->ssl);
 }
 
 /// Reads at most n bytes of data into `out`. `raw` is memory for the records,
@@ -531,9 +695,10 @@ EXPORT int64_t doxc_tls_read(doxc_tls *t, uint8_t *raw, int64_t raw_size,
     got += rc;
   }
   // the answer to a key update, or an alert
-  if (t->out_at < t->out_end) Flush(t);
+  if (t->out_at < t->out_end && !Flush(t)) t->mute = true;
   End(t);
-  if (got == 0) return result;
+  // with a failed send, no more comes than what is there
+  if (got == 0) return result == kWait && t->mute ? kBroken : result;
   bool more = got == n ? SSL_pending(t->ssl) > 0 || t->in_at < t->in_end
                        : result != kWait;
   return more ? got | kMore : got;
@@ -546,11 +711,15 @@ EXPORT int64_t doxc_tls_write(doxc_tls *t, const uint8_t *data, int64_t n) {
   if (!t->ready) return kFailed;
   int64_t done = 0;
   while (true) {
-    if (t->broken || !Flush(t)) {
-      t->broken = true;
-      return done > 0 ? done : static_cast<int64_t>(kBroken);
+    bool first = t->corked && n > 0;
+    t->corked = false;
+    if (!first) {
+      if (t->broken || t->mute || !Flush(t)) {
+        t->mute = true;
+        return done > 0 ? done : static_cast<int64_t>(kBroken);
+      }
+      if (t->out_at < t->out_end || done == n || done >= kWriteMax) return done;
     }
-    if (t->out_at < t->out_end || done == n || done >= kWriteMax) return done;
     int64_t left = n - done;
     int size = left < kWriteStep ? static_cast<int>(left) : kWriteStep;
     int rc = SSL_write(t->ssl, data + done, size);
@@ -573,6 +742,7 @@ EXPORT void doxc_tls_free(void *p) {
   SSL_free(t->ssl);
   free(t->held);
   free(t->out);
+  doxc_context_free(t->context);
   free(t);
 }
 

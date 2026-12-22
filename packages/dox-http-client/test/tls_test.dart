@@ -460,21 +460,29 @@ void main() {
     expect(latin1.decode(got), isNot(contains('POST')));
   });
 
+  /// The page of `openssl s_server` with [cert]. It says if the handshake was
+  /// a short one ("Reused") or a full one ("New"). It closes TLS after each
+  /// page: dart:io does not.
+  Future<(Process, int)> pages(Cert cert, String version, [int at = 0]) async {
+    Process server = await Process.start('openssl', <String>[
+      ...<String>['s_server', '-accept', '127.0.0.1:$at', '-www'],
+      '-tls${version.replaceFirst('.', '_')}',
+      ...<String>['-cert', '${cert.name}.pem', '-key', '${cert.name}.key'],
+    ]);
+    addTearDown(server.kill);
+    server.stderr.drain<void>().ignore();
+    String line = await server.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .firstWhere((String line) => line.startsWith('ACCEPT'));
+    // it does not print a port that it was given
+    return (server, at == 0 ? int.parse(line.split(':').last) : at);
+  }
+
   for (String version in <String>['1.2', '1.3']) {
-    // openssl closes TLS after its page: dart:io does not
     test('TLS $version only, a page that ends with TLS', () async {
-      Process server = await Process.start('openssl', <String>[
-        ...<String>['s_server', '-accept', '127.0.0.1:0', '-www'],
-        '-tls${version.replaceFirst('.', '_')}',
-        ...<String>['-cert', '${good.name}.pem', '-key', '${good.name}.key'],
-      ]);
-      addTearDown(server.kill);
-      server.stderr.drain<void>().ignore();
-      String line = await server.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .firstWhere((String line) => line.startsWith('ACCEPT'));
-      Uri page = url('a.test', int.parse(line.split(':').last));
+      (Process, int) server = await pages(good, version);
+      Uri page = url('a.test', server.$2);
       DoxHttpClient client = make(trust: root.pem + middle.pem);
       for (int i = 0; i < 2; i++) {
         DoxHttpClientResponse res = await client.get(page);
@@ -486,6 +494,61 @@ void main() {
         );
         expect(streamed.trimRight().toLowerCase(), endsWith('</html>'));
       }
+    });
+
+    test('TLS $version: a session is used for the same name only', () async {
+      (Process, int) server = await pages(good, version);
+      int port = server.$2;
+      Matcher full = contains('New, TLSv$version');
+      Matcher short = contains('Reused, TLSv$version');
+      String trust = root.pem + middle.pem;
+      DoxHttpClient client = make(trust: trust);
+      Future<String> get(DoxHttpClient client, String host) async =>
+          (await client.get(url(host, port))).body;
+      expect(await get(client, 'a.test'), full);
+      for (int i = 0; i < 12; i++) {
+        expect(await get(client, 'a.test'), short);
+      }
+      expect(await get(client, 'b.test'), full);
+      expect(await get(client, 'b.test'), short);
+      expect(await get(client, '127.0.0.1'), full);
+      expect(await get(client, '127.0.0.1'), short);
+      // this server has no certificate for this name: a session of another
+      // name must not hide it
+      await expectLater(
+        get(client, 'c.test'),
+        failsWith(DoxHttpFailure.tlsFailed),
+      );
+      // another client, also with the same certificates
+      expect(await get(make(trust: trust), 'a.test'), full);
+    });
+
+    test('TLS $version: a session that the server refuses', () async {
+      (Process, int) server = await pages(good, version);
+      int port = server.$2;
+      DoxHttpClient client = make(trust: root.pem + middle.pem);
+      Future<String> get() async =>
+          (await client.get(url('a.test', port))).body;
+      Future<void> change(Cert cert) async {
+        server.$1.kill();
+        await server.$1.exitCode;
+        server = await pages(cert, version, port);
+      }
+
+      await get();
+      expect(await get(), contains('Reused'));
+      // a new process does not know the session: the full check again
+      await change(good);
+      expect(await get(), contains('New'));
+      expect(await get(), contains('Reused'));
+      await change(authority.leaf(middle, 'DNS:c.test'));
+      for (int i = 0; i < 2; i++) {
+        await expectLater(get(), failsWith(DoxHttpFailure.tlsFailed));
+      }
+      await change(authority.leaf(root, 'DNS:a.test', from: -9, to: -1));
+      await expectLater(get(), failsWith(DoxHttpFailure.tlsFailed));
+      await change(good);
+      expect(await get(), contains('New'));
     });
   }
 
