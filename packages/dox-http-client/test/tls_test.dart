@@ -253,7 +253,8 @@ void main() {
 
   setUpAll(() {
     dir = Directory.systemTemp.createTempSync('dox_tls_test');
-    authority = Authority(dir.path);
+    // a backslash is an escape in the config file of openssl
+    authority = Authority(dir.path.replaceAll(r'\', '/'));
     root = authority.authority();
     middle = authority.authority(root);
     good = authority.leaf(middle, 'DNS:a.test, DNS:b.test, IP:127.0.0.1');
