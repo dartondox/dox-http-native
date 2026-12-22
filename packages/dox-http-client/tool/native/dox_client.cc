@@ -217,9 +217,12 @@ struct Kept {
   int32_t port;
 };
 
-/// Most sessions of a client, and of one server in it.
+/// Most sessions of a client, and of one server in it. Each new connection
+/// uses one and mostly gets one back. So with fewer than the connections that
+/// start at the same time, some handshakes are full ones: with 16 at once and
+/// room for 8, it was one of 10.
 static const int kKeptMax = 128;
-static const int kKeptOfOne = 8;
+static const int kKeptOfOne = 32;
 
 /// The TLS setup of one client.
 struct doxc_context {
@@ -478,7 +481,8 @@ static bool Flush(doxc_tls *t) {
   while (t->out_at < t->out_end) {
     size_t left = t->out_end - t->out_at;
 #ifdef _WIN32
-    // Windows takes all of a big send at once, see _wsSendMax in libc.dart
+    // Windows takes all of a big send at once:
+    // see _wsSendMax in libc.dart of dox_io
     int size = left < 65536 ? static_cast<int>(left) : 65536;
     int n = send(static_cast<SOCKET>(t->fd),
                  reinterpret_cast<const char *>(t->out + t->out_at), size, 0);

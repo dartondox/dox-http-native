@@ -479,6 +479,25 @@ void main() {
     return (server, at == 0 ? int.parse(line.split(':').last) : at);
   }
 
+  test(
+    'TLS 1.3: 16 connections at once use a session each',
+    () async {
+      (Process, int) server = await pages(good, '1.3');
+      DoxHttpClient client = make(trust: root.pem + middle.pem);
+      Future<List<bool>> wave() => Future.wait(<Future<bool>>[
+        for (int i = 0; i < 16; i++)
+          client
+              .get(url('a.test', server.$2))
+              .then((DoxHttpClientResponse res) => res.body.contains('Reused')),
+      ]);
+      await wave();
+      for (int i = 0; i < 3; i++) {
+        expect(await wave(), everyElement(isTrue));
+      }
+    },
+    skip: Platform.environment['DOX_ENGINE'] == 'dart' ? false : 'Rust keeps 8',
+  );
+
   for (String version in <String>['1.2', '1.3']) {
     test('TLS $version only, a page that ends with TLS', () async {
       (Process, int) server = await pages(good, version);
