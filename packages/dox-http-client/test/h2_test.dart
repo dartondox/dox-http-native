@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_http_client/src/h2/h2.dart';
@@ -15,13 +16,22 @@ class Log implements H2Listener {
 
   @override
   void onHead(H2Stream s, int status, Uint8List lines, int coding, int length) {
-    String text = utf8.decode(lines).replaceAll('\n', '|');
+    String text = utf8
+        .decode(lines, allowMalformed: true)
+        .replaceAll('\n', '|');
     events.add('${s.id} head $status $text $coding $length');
   }
 
   @override
-  void onData(H2Stream s, Uint8List b, int from, int to, bool last) =>
-      events.add('${s.id} data ${utf8.decode(b.sublist(from, to))}');
+  void onData(
+    H2Stream s,
+    Uint8List b,
+    int from,
+    int to,
+    bool last,
+  ) => events.add(
+    '${s.id} data ${utf8.decode(b.sublist(from, to), allowMalformed: true)}',
+  );
 
   @override
   void onEnd(H2Stream s) => events.add('${s.id} end');
@@ -637,6 +647,40 @@ void main() {
     expect(conn.events.first, '1 reset bad');
     expect(conn.events[1], startsWith('3 head 200 x-a:vvv'));
     expect(conn.events[2], '3 end');
+  });
+
+  test('changed bytes never throw', () {
+    Uint8List good = join(<List<int>>[
+      settings(<int, int>{3: 9, 4: 70000}),
+      head(1, 4, <String>[':status: 200', 'content-length: 6', 'x-a: 1']),
+      frame(0, 8, 1, <int>[2, ...'abc--'.codeUnits]),
+      frame(8, 0, 0, be32(1000)),
+      frame(1, 0, 3, <int>[0x88, 0x40, 1, 0x61, 0x82, 0xff, 0xff]),
+      frame(9, 4, 3, <int>[0x3f, 0xe1, 0x1f, 0xbe]),
+      frame(0, 1, 1, 'def'.codeUnits),
+      frame(3, 0, 5, be32(7)),
+      frame(6, 0, 0, Uint8List(8)),
+      frame(7, 0, 0, <int>[...be32(5), ...be32(0)]),
+    ]);
+    Random random = Random(20261222);
+    for (int round = 0; round < 50000; round++) {
+      Uint8List bytes = Uint8List.fromList(good);
+      for (int i = random.nextInt(4); i >= 0; i--) {
+        bytes[random.nextInt(bytes.length)] = random.nextInt(256);
+      }
+      Conn conn = Conn()
+        ..open()
+        ..open(more: true)
+        ..open();
+      int split = random.nextInt(bytes.length);
+      try {
+        int used = conn.h2.recv(bytes, split);
+        if (used < 0) continue;
+        conn.h2.recv(bytes.sublist(used), bytes.length - used);
+      } catch (e, trace) {
+        fail('round $round: $e\n$trace\n$bytes');
+      }
+    }
   });
 
   test('with no stream numbers left it takes no request', () {
