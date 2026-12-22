@@ -225,6 +225,37 @@ jobs:
           command -v openssl
           dart test --concurrency=1
 
+  # The Dart engine of the client on each OS. It does not have HTTPS and
+  # decoded bodies yet, so the tests with these words in the name are out.
+  test-client-dart:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+        with:
+          sdk: stable
+      - run: dart pub get
+      - name: Dart tests
+        shell: bash
+        working-directory: packages/dox-http-client
+        env:
+          DOX_ENGINE: dart
+        run: >-
+          dart test --concurrency=1 -n '^(?!.*(https|gzip|decoded|PEM|certificate))'
+          test/answer_test.dart test/edge_test.dart test/client_test.dart
+          test/http_conformance_test.dart test/http_package_test.dart
+          test/parity_test.dart test/request_test.dart
+          test/request_headers_test.dart test/request_listener_test.dart
+
   # HTTP/2 conformance: h2spec (strict) against a small Dart server with
   # `http2: true` (tool/h2spec_server.dart). All tests must pass but one:
   # 3.5/2 sends a bad preface. On a port with HTTP/2 and HTTP/1.1, a bad
