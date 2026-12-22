@@ -55,8 +55,11 @@ final class AnswerHead {
   /// The connection may be used again.
   bool keep = false;
 
-  /// The body has a gzip or Brotli coding.
-  bool coded = false;
+  /// The coding of the body: 0 for none (or one that stays as it is),
+  /// [gzip] or [brotli].
+  int coding = 0;
+  static const int gzip = 1;
+  static const int brotli = 2;
 
   /// `:reason\n`, then `name:value\n` for each header with the name in lower
   /// case.
@@ -134,7 +137,7 @@ final class AnswerHead {
       _close = false;
       _codings = 0;
       chunked = false;
-      coded = false;
+      coding = 0;
       int count = 0;
       while (true) {
         if (p >= end) return partial;
@@ -261,10 +264,12 @@ final class AnswerHead {
         }
       case 16 when _is(out, start, 'content-encoding'):
         _codings++;
-        coded =
-            _token(out, value, end, 'gzip') ||
-            _token(out, value, end, 'x-gzip') ||
-            _token(out, value, end, 'br');
+        if (_token(out, value, end, 'gzip') ||
+            _token(out, value, end, 'x-gzip')) {
+          coding = gzip;
+        } else if (_token(out, value, end, 'br')) {
+          coding = brotli;
+        }
     }
     return 0;
   }
@@ -274,7 +279,7 @@ final class AnswerHead {
     if (_close) keep = false;
     length = _length;
     // more than one coding (rare) stays as it is
-    if (_codings != 1) coded = false;
+    if (_codings != 1) coding = 0;
     if (headOnly || status == 204 || status == 304) {
       length = 0;
       chunked = false;
@@ -319,6 +324,27 @@ final class AnswerHead {
     return true;
   }
 }
+
+/// The header [lines] of an [AnswerHead] without `content-encoding` and
+/// `content-length`: they are not true for a decoded body.
+Uint8List decodedLines(Uint8List lines) {
+  Uint8List out = Uint8List(lines.length);
+  int o = 0;
+  for (int start = 0; start < lines.length;) {
+    int end = lines.indexOf(0x0a, start) + 1;
+    if (end == 0) end = lines.length;
+    if (!_named(lines, start, end, 'content-encoding:') &&
+        !_named(lines, start, end, 'content-length:')) {
+      out.setRange(o, o + end - start, lines, start);
+      o += end - start;
+    }
+    start = end;
+  }
+  return Uint8List.sublistView(out, 0, o);
+}
+
+bool _named(Uint8List b, int start, int end, String name) =>
+    end - start >= name.length && AnswerHead._is(b, start, name);
 
 /// Reads a chunked body in steps, as the bytes come.
 final class ChunkReader {

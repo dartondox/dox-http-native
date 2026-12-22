@@ -163,9 +163,6 @@ Future<Uint8List> collect(Stream<List<int>> stream) async {
   return bytes.takeBytes();
 }
 
-/// The engine that has no HTTPS and no decoding yet.
-final bool dartEngine = Platform.environment['DOX_ENGINE'] == 'dart';
-
 void main() {
   late DoxHttpClient client;
 
@@ -1053,45 +1050,6 @@ void main() {
       expect(ended - last, lessThan(2500));
     }, timeout: const Timeout(Duration(seconds: 60)));
   });
-
-  test('what the Dart engine can not do yet is a clear error', () async {
-    await expectLater(
-      client.get(Uri.parse('https://127.0.0.1:1/')),
-      throwsUnsupportedError,
-    );
-    await expectLater(
-      client.sendStreamed(
-        'POST',
-        Uri.parse('https://127.0.0.1:1/'),
-        body: Stream<List<int>>.value(<int>[1]),
-      ),
-      throwsUnsupportedError,
-    );
-    RawServer server = await RawServer.start((Peer peer) async {
-      while (true) {
-        String? head = await peer.head();
-        if (head == null) return;
-        if (!head.contains('identity')) {
-          expect(head, isNot(contains('accept-encoding')));
-        }
-        peer.write(
-          'HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n'
-          'Content-Length: 3\r\n\r\nabc',
-        );
-      }
-    });
-    await expectLater(client.get(server.url), throwsUnsupportedError);
-    await expectLater(
-      client.sendStreamed('GET', server.url),
-      throwsUnsupportedError,
-    );
-    // the caller asks for a coding itself: the bytes as they are
-    DoxHttpClientResponse res = await client.get(
-      server.url,
-      headers: <String, String>{'accept-encoding': 'identity'},
-    );
-    expect(res.body, 'abc');
-  }, skip: dartEngine ? false : 'only for DOX_ENGINE=dart');
 }
 
 /// Answers one request on each connection and closes it.

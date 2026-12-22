@@ -12,6 +12,7 @@ import 'addresses.dart';
 import 'answer.dart';
 import 'bindings.dart';
 import 'libc.dart' as c;
+import 'native.dart';
 import 'poller.dart';
 import 'waker.dart';
 
@@ -634,11 +635,25 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     Future<List<InternetAddress>> Function(String host)? lookup,
   }) : _lookup = lookup ?? InternetAddress.lookup {
     if (_mode == 'dart') {
+      Uint8List pem = utf8.encode(trustedCertificates ?? '');
+      TlsContext? tls;
+      // with no library an https:// request says so
+      if (pem.isNotEmpty && hasNative) {
+        tls = TlsContext.create(pem);
+        if (tls == null) {
+          throw ArgumentError.value(
+            trustedCertificates,
+            'trustedCertificates',
+            'must be certificates as PEM text',
+          );
+        }
+      }
       _engine = _DartEngine(
         this,
         maxConnectionsPerHost,
         maxResponseSize,
         idleTimeout,
+        tls,
       );
       return;
     }
@@ -679,7 +694,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   }
 
   /// The engine: `rust`, `rustfix` (with the fix of the redirect check) or
-  /// `dart`. The Dart engine has no HTTPS, HTTP/2 and decoding yet.
+  /// `dart`. The Dart engine has no HTTP/2 yet.
   static final String _mode = Platform.environment['DOX_ENGINE'] ?? 'rust';
   static final bool _statusFirst = _mode != 'rust';
   _DartEngine? _engine;
@@ -1296,7 +1311,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       headers,
       body,
       bodyBytes,
-      coded && _engine == null,
+      coded && (_engine == null || hasNative),
     );
     // the length of a request record is 32 bits
     if (request.length > _maxRequest) {
@@ -1360,7 +1375,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       headers,
       null,
       null,
-      coded && _engine == null,
+      coded && (_engine == null || hasNative),
       stream: body != null,
       streamLength: contentLength,
     );
@@ -1389,11 +1404,8 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
 
   /// Looks up the host of [pending] and sends it.
   void _start(_Pending pending) {
-    if (_engine != null && pending.flags & _tls != 0) {
-      return pending.fail(
-        UnsupportedError('DOX_ENGINE=dart has no https:// yet'),
-        StackTrace.current,
-      );
+    if (_engine != null && pending.flags & _tls != 0 && !hasNative) {
+      return pending.fail(noNative('https://'), StackTrace.current);
     }
     InternetAddress? address = InternetAddress.tryParse(pending.url.host);
     if (address != null) {
@@ -1954,7 +1966,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
     }
     if (error == _eCoded) {
       return pending.fail(
-        UnsupportedError('DOX_ENGINE=dart can not decode this body yet'),
+        noNative('a gzip or Brotli answer'),
         StackTrace.current,
       );
     }

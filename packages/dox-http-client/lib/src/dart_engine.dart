@@ -15,9 +15,11 @@ const int _mEnd = 3;
 const int _eConnect = 1;
 const int _eTimeout = 2;
 const int _eClosed = 3;
+const int _eBad = 4;
 const int _eTooBig = 5;
+const int _eTls = 6;
 
-/// A body with a coding that this engine can not decode yet.
+/// A coded body, and no library to decode it.
 const int _eCoded = 7;
 
 /// One connection of [_DartEngine]. It has one request at a time.
@@ -40,6 +42,18 @@ class _DConn implements Finalizable {
 
   /// The connect goes on, as a race when it has more than one address.
   bool connecting = true;
+
+  /// TLS of an `https://` connection, from the end of its connect on.
+  Tls? tls;
+
+  /// The TLS handshake goes on: the certificate is not checked yet.
+  bool shaking = false;
+
+  /// TLS has records that the socket did not take yet.
+  bool waits = false;
+
+  /// It is in [_DartEngine._looks].
+  bool looks = false;
   _DRace? race;
 
   /// how many addresses the connect tried, 0 when it had only one
@@ -58,6 +72,9 @@ class _DConn implements Finalizable {
   Uint8List out = _noLines;
   int outLen = 0;
   int sent = 0;
+
+  /// Not all of the request is out.
+  bool get unsent => sent < outLen || waits;
 
   /// a send failed: the read shows why
   bool broken = false;
@@ -93,6 +110,21 @@ class _DConn implements Finalizable {
   /// count.
   Uint8List? body;
   int bodyLen = 0;
+
+  // a body to decode
+
+  /// [Decoder.gzip], [Decoder.brotli], or 0: the body stays as it is.
+  int coding = 0;
+
+  /// For a streamed body, with the count of decoded bytes.
+  Decoder? decoder;
+  int decoded = 0;
+
+  /// The listener has enough: these coded bytes wait. [restWhole]: they are
+  /// the last ones, and [restClean]: no byte came after them.
+  Uint8List? rest;
+  bool restWhole = false;
+  bool restClean = false;
 }
 
 /// The connect race of a connection with more than one address (RFC 8305):
@@ -119,14 +151,18 @@ class _DDial implements Finalizable {
   final int place;
 }
 
-/// The connections to one address and port.
+/// The connections to one address and port. For `https://` also to one server
+/// name: the certificate of a connection was checked for that name only.
 class _DPool {
-  _DPool(this.key, this.address, this.port);
+  _DPool(this.key, this.address, this.port, this.host);
 
   /// its key in [_DartEngine._pools]
   final int key;
   final Uint8List address;
   final int port;
+
+  /// the host of the URL for `https://`, null for `http://`
+  final String? host;
   final List<_DConn> idle = <_DConn>[];
 
   /// open connections, busy and idle
@@ -139,7 +175,8 @@ class _DPool {
   bool pumping = false;
 }
 
-/// The HTTP/1.1 engine in Dart, on the sockets of the OS. Only `http://`.
+/// The HTTP/1.1 engine in Dart, on the sockets of the OS. TLS and the decoding
+/// of bodies are in the native library, see native.dart.
 ///
 /// All work is in [submit] (the request goes out at once) and in [_tick],
 /// which reads the sockets that are ready. After a tick with events the next
@@ -150,8 +187,13 @@ class _DPool {
 /// calls to a [_StreamPending]. It can start or stop requests and close the
 /// client: after such a call, the state of the connection is checked again.
 class _DartEngine implements Wakeable {
-  _DartEngine(this.client, int maxPerHost, int maxBody, Duration idleTimeout)
-    : _maxPerHost = maxPerHost < 0 ? 0 : maxPerHost,
+  _DartEngine(
+    this.client,
+    int maxPerHost,
+    int maxBody,
+    Duration idleTimeout,
+    this._context,
+  ) : _maxPerHost = maxPerHost < 0 ? 0 : maxPerHost,
       _maxWhole = maxBody <= 0 || maxBody > _bodyLimit ? _bodyLimit : maxBody,
       _maxStream = maxBody <= 0 ? noLimit : maxBody,
       _idleTime = idleTimeout.inMicroseconds {
@@ -162,6 +204,10 @@ class _DartEngine implements Wakeable {
   }
 
   final DoxHttpClient client;
+
+  /// Null before the first `https://` connection of a client with no
+  /// certificates of its own.
+  TlsContext? _context;
   late final Waker _waker;
   late final Poller _poller;
 
@@ -238,6 +284,18 @@ class _DartEngine implements Wakeable {
   /// the streams that got parts in this tick
   final List<_StreamPending> _touched = <_StreamPending>[];
 
+  /// The connections that have more bytes, but no event will say it: TLS or
+  /// a decoder holds them. The next tick goes on with them.
+  List<_DConn> _looks = <_DConn>[];
+
+  /// for the TLS records of one read
+  late final Uint8List _raw = Uint8List(_rawSize);
+  static const int _rawSize = 1 << 17;
+
+  /// for one part of a decoded body
+  late final Uint8List _part = Uint8List(_partSize);
+  static const int _partSize = 1 << 16;
+
   // ---- the requests ----
 
   void submit(_Pending req) {
@@ -251,14 +309,21 @@ class _DartEngine implements Wakeable {
       req.deadline = client._clock.elapsedMicroseconds + req.uploadWait;
     }
     if (req.deadline != 0) _dueAt(req.deadline);
-    _begin(_pool(req.addresses[req.index].rawAddress, req.url.port), req);
+    _begin(
+      _pool(
+        req.addresses[req.index].rawAddress,
+        req.url.port,
+        req.flags & DoxHttpClient._tls != 0 ? req.url.host : null,
+      ),
+      req,
+    );
     if (!_ticking && !_armed && !client._closed) _arm();
   }
 
   /// The pool of an address. The key of an IPv4 address is the address and
-  /// the port. That of an IPv6 address is a hash: the next key when another
-  /// address has it.
-  _DPool _pool(Uint8List address, int port) {
+  /// the port. That of an IPv6 address or of `https://` is a hash: the next
+  /// key when another one has it.
+  _DPool _pool(Uint8List address, int port, String? host) {
     int key = port;
     if (address.length == 4) {
       for (int i = 0; i < 4; i++) {
@@ -270,10 +335,15 @@ class _DartEngine implements Wakeable {
       }
       key |= 1 << 60;
     }
+    if (host != null) key = (key ^ host.hashCode << 20) | 1 << 61;
     while (true) {
       _DPool? pool = _pools[key];
-      if (pool == null) return _pools[key] = _DPool(key, address, port);
-      if (pool.port == port && _same(pool.address, address)) return pool;
+      if (pool == null) return _pools[key] = _DPool(key, address, port, host);
+      if (pool.port == port &&
+          pool.host == host &&
+          _same(pool.address, address)) {
+        return pool;
+      }
       key++;
     }
   }
@@ -293,7 +363,11 @@ class _DartEngine implements Wakeable {
       // Read first. The server may have closed the connection, or sent
       // bytes nobody asked for: they must not become the answer to this
       // request.
-      if (c.recv(conn.fd, _one, 1) >= 0 || !c.isWait(c.errno())) {
+      Tls? tls = conn.tls;
+      bool quiet = tls != null
+          ? tls.read(_raw, _one, 0, 1) == TlsResult.wait
+          : c.recv(conn.fd, _one, 1) < 0 && c.isWait(c.errno());
+      if (!quiet) {
         _drop(conn);
         continue;
       }
@@ -460,10 +534,84 @@ class _DartEngine implements Wakeable {
     }
     conn.connecting = false;
     _connecting--;
+    if (conn.pool.host != null) return _secure(conn);
     _write(conn);
     // closed before one byte went out
     if (conn.broken && conn.sent == 0 && !conn.closed) {
       _lost(conn, _eConnect | conn.tried << 8);
+    }
+  }
+
+  // ---- TLS ----
+
+  /// Starts the TLS handshake of [conn].
+  void _secure(_DConn conn) {
+    String host = conn.pool.host!;
+    InternetAddress? ip = InternetAddress.tryParse(host);
+    Tls? tls = Tls.create(
+      _context ??= TlsContext.create(_noLines)!,
+      conn.fd,
+      ip?.rawAddress ?? utf8.encode(host),
+      ip != null,
+    );
+    if (tls == null) return _lost(conn, _eTls);
+    conn
+      ..tls = tls
+      ..shaking = true;
+    _shake(conn);
+  }
+
+  /// Goes on with the handshake. The request goes out only after it: then the
+  /// certificate is good.
+  void _shake(_DConn conn) {
+    Tls tls = conn.tls!;
+    switch (tls.handshake()) {
+      case 1:
+        conn.shaking = false;
+        _write(conn);
+        // records may have come with the end of the handshake
+        if (!conn.closed) _look(conn);
+      case TlsResult.wait:
+        _want(conn, tls.waits ? pollIn | pollOut : pollIn);
+      case TlsResult.failed:
+        _lost(conn, _eTls);
+      case TlsResult.unreached:
+        _lost(conn, _eConnect | conn.tried << 8);
+      case _:
+        _lost(conn, _eClosed);
+    }
+  }
+
+  /// The next tick goes on with [conn], also with no event.
+  void _look(_DConn conn) {
+    if (!conn.looks) {
+      conn.looks = true;
+      _looks.add(conn);
+    }
+    _soon();
+  }
+
+  void _lookAgain() {
+    List<_DConn> list = _looks;
+    _looks = <_DConn>[];
+    for (_DConn conn in list) {
+      conn.looks = false;
+      Uint8List? rest = conn.rest;
+      if (conn.closed) continue;
+      if (rest != null) {
+        _inflate(
+          conn,
+          conn.req! as _StreamPending,
+          rest,
+          0,
+          rest.length,
+          conn.restWhole,
+          conn.restClean,
+        );
+      } else if (conn.events != 0) {
+        // not for a listener that has enough: see [resume]
+        _read(conn);
+      }
     }
   }
 
@@ -479,6 +627,8 @@ class _DartEngine implements Wakeable {
   }
 
   void _flush(_DConn conn) {
+    Tls? tls = conn.tls;
+    if (tls != null) return _flushTls(conn, tls);
     int sent = conn.sent;
     int start = sent;
     int length = conn.outLen;
@@ -505,6 +655,25 @@ class _DartEngine implements Wakeable {
     conn.sent = sent;
     conn.wrote += sent - start;
     _want(conn, sent < length && !conn.broken ? pollIn | pollOut : pollIn);
+  }
+
+  /// [_flush] through TLS. [_DConn.sent] is what TLS took.
+  void _flushTls(_DConn conn, Tls tls) {
+    int start = conn.sent;
+    while (!conn.broken) {
+      int n = tls.write(conn.out, conn.sent, conn.outLen);
+      if (n < 0) {
+        conn.broken = true;
+        _look(conn);
+        break;
+      }
+      conn
+        ..sent += n
+        ..waits = tls.waits;
+      if (conn.waits || conn.sent == conn.outLen) break;
+    }
+    conn.wrote += conn.sent - start;
+    _want(conn, conn.unsent && !conn.broken ? pollIn | pollOut : pollIn);
   }
 
   void _want(_DConn conn, int events) {
@@ -648,18 +817,21 @@ class _DartEngine implements Wakeable {
         int events = _poller.eventsAt(i);
         if (conn.connecting) {
           _dialed(conn, fd, events);
+        } else if (conn.shaking) {
+          _shake(conn);
         } else {
-          if (events & pollOut != 0 && conn.sent < conn.outLen) _write(conn);
+          if (events & pollOut != 0 && conn.unsent) _write(conn);
           if (events & ~pollOut != 0 && !conn.closed) _read(conn);
         }
       }
+      if (_looks.isNotEmpty) _lookAgain();
       if (c.isWindows && _connecting > 0) _lookAtDials();
       if (_touched.isNotEmpty) _giveParts();
     } finally {
       _ticking = false;
       if (!client._closed) {
         // more answers may wait: look again after a turn of the event loop
-        if (n > 0 && _busy > 0) {
+        if ((n > 0 && _busy > 0) || _looks.isNotEmpty) {
           _soon();
         } else if (!_armed) {
           _arm();
@@ -686,6 +858,18 @@ class _DartEngine implements Wakeable {
 
   // ---- receive ----
 
+  /// Reads at most [n] bytes of [conn] into [buf] at [at]: the count, or 0 and
+  /// below for [_noBytes].
+  int _recv(_DConn conn, Uint8List buf, int at, int n) {
+    Tls? tls = conn.tls;
+    if (tls == null) {
+      return c.recv(conn.fd, at == 0 ? buf : Uint8List.sublistView(buf, at), n);
+    }
+    int got = tls.read(_raw, buf, at, n);
+    if (tls.more) _look(conn);
+    return got;
+  }
+
   void _read(_DConn conn) {
     _Pending? req = conn.req;
     Uint8List? body = conn.body;
@@ -701,7 +885,7 @@ class _DartEngine implements Wakeable {
       if (room <= 0) return _want(conn, 0);
     }
     Uint8List buf = _buf;
-    int n = c.recv(conn.fd, buf, room);
+    int n = _recv(conn, buf, 0, room);
     if (n <= 0) return _noBytes(conn, n);
     if (req == null) {
       // bytes with no request: the server is not in step
@@ -730,11 +914,7 @@ class _DartEngine implements Wakeable {
   void _readBody(_DConn conn, Uint8List body) {
     int have = conn.bodyLen;
     int left = body.length - have;
-    int n = c.recv(
-      conn.fd,
-      Uint8List.sublistView(body, have),
-      left < _readMax ? left : _readMax,
-    );
+    int n = _recv(conn, body, have, left < _readMax ? left : _readMax);
     if (n <= 0) return _noBytes(conn, n);
     have += n;
     conn.bodyLen = have;
@@ -747,11 +927,19 @@ class _DartEngine implements Wakeable {
 
   /// A read gave no byte: nothing is there, or the connection ended.
   void _noBytes(_DConn conn, int n) {
-    if (n < 0 && c.isWait(c.errno())) return;
+    if (conn.tls != null) {
+      if (n == TlsResult.wait) return;
+      if (n == TlsResult.failed) return _lost(conn, _eTls);
+    } else if (n < 0 && c.isWait(c.errno())) {
+      return;
+    }
+    // A body that ends with the connection. For TLS, 0 is the close of TLS:
+    // an end with none may be a cut body.
     _Pending? req = conn.req;
     if (req != null && conn.mode == _mEnd && n == 0 && !conn.broken) {
-      if (req is _StreamPending) return _finishStream(conn, req, false);
-      return _finish(conn, _bodyOf(conn), false);
+      if (req is! _StreamPending) return _finish(conn, _bodyOf(conn), false);
+      if (conn.coding == 0) return _finishStream(conn, req, false);
+      return _inflate(conn, req, _noLines, 0, 0, true, false);
     }
     _lost(conn, _eClosed);
   }
@@ -769,14 +957,17 @@ class _DartEngine implements Wakeable {
     if (at < 0) return _lost(conn, -at);
     if (at == 0) return _hold(conn, buf, 0, n);
     int length = head.length;
-    // A redirect is read for its `location`. An answer to a request that
-    // asks for its own codings, or for a part, stays as it is.
-    if (head.coded &&
-        length != 0 &&
-        req.flags & DoxHttpClient._decode != 0 &&
-        (head.status < 300 || head.status >= 400)) {
-      return _lost(conn, _eCoded);
+    // An answer to a request that asks for its own codings, or for a part,
+    // stays as it is.
+    conn.coding = length != 0 && req.flags & DoxHttpClient._decode != 0
+        ? head.coding
+        : 0;
+    if (conn.coding != 0 && !hasNative) {
+      // a redirect is read for its `location`
+      if (head.status < 300 || head.status >= 400) return _lost(conn, _eCoded);
+      conn.coding = 0;
     }
+    conn.status = head.status;
     // what comes after the head has no part in it
     conn.held = null;
     conn.keep = head.keep;
@@ -796,16 +987,17 @@ class _DartEngine implements Wakeable {
       }
       // the timeout is for the head
       req.deadline = 0;
-      req.onHead(head.status, head.lines);
+      req.onHead(
+        head.status,
+        conn.coding == 0 ? head.lines : decodedLines(head.lines),
+      );
       // it may have stopped an upload: code of the user
       if (conn.closed || !identical(conn.req, req)) return;
       if (length == 0) return _finishStream(conn, req, at == n);
       if (at < n) _take(conn, req, buf, at, n);
       return;
     }
-    conn
-      ..status = head.status
-      ..lines = head.lines;
+    conn.lines = head.lines;
     if (length < 0) {
       if (at < n) _take(conn, req, buf, at, n);
       return;
@@ -867,6 +1059,9 @@ class _DartEngine implements Wakeable {
     int size = end - p;
     if (req is _StreamPending) {
       conn.bodyLen += size;
+      if (conn.coding != 0) {
+        return _inflate(conn, req, buf, p, end, whole, clean);
+      }
       if (conn.bodyLen > _maxStream) return _lost(conn, _eTooBig);
       if (size > 0) {
         req.received += size;
@@ -898,6 +1093,136 @@ class _DartEngine implements Wakeable {
     return Uint8List.sublistView(body, 0, conn.bodyLen);
   }
 
+  // ---- decode ----
+
+  /// Gives the listener of [req] what the coded bytes buf[p, end) decode to,
+  /// as far as it has room. [whole]: they are the last of the body.
+  void _inflate(
+    _DConn conn,
+    _StreamPending req,
+    Uint8List buf,
+    int p,
+    int end,
+    bool whole,
+    bool clean,
+  ) {
+    Decoder? decoder = conn.decoder;
+    if (decoder == null) {
+      if (p == end) {
+        // an empty body is not coded
+        if (whole) _finishStream(conn, req, clean);
+        return;
+      }
+      decoder = conn.decoder = Decoder(conn.coding);
+    }
+    while (true) {
+      int room = _high - (req.received - req.consumed);
+      if (room <= 0) {
+        // the listener has enough: [resume] goes on
+        conn
+          ..rest = identical(buf, conn.rest)
+              ? Uint8List.sublistView(buf, p, end)
+              : buf.sublist(p, end)
+          ..restWhole = whole
+          ..restClean = clean;
+        return _want(conn, 0);
+      }
+      if (room > _partSize) room = _partSize;
+      int result = decoder.step(
+        buf,
+        p,
+        end,
+        whole ? Decoder.last : Decoder.part,
+        _part,
+        0,
+        room,
+      );
+      p += decoder.used;
+      int made = decoder.made;
+      if (made > 0) {
+        conn.decoded += made;
+        if (conn.decoded > _maxStream) return _lost(conn, _eTooBig);
+        req.received += made;
+        req.onPart(_part.sublist(0, made));
+        _touched.add(req);
+      }
+      switch (result) {
+        case Decoder.full:
+          continue;
+        case Decoder.wait:
+          if (conn.rest == null) return;
+          // the socket was left alone for these bytes
+          conn.rest = null;
+          _want(conn, conn.unsent ? pollIn | pollOut : pollIn);
+          if (conn.tls != null) _look(conn);
+          return;
+        case Decoder.done:
+          return _finishStream(conn, req, clean);
+        case _:
+          // a redirect is read for its `location`, not for its body
+          if (conn.status >= 300 && conn.status < 400) {
+            return _finishStream(conn, req, false);
+          }
+          return _lost(conn, _eBad);
+      }
+    }
+  }
+
+  /// The most bytes that one step of [_decode] makes: the VM can not stop the
+  /// isolate during it.
+  static const int _stepMax = 1 << 20;
+
+  /// The decoded [body]. Null: an error, in [_decodeError].
+  Uint8List? _decode(int coding, Uint8List body) {
+    int n = body.length;
+    // gzip has the size at the end. Any size can be there: it is only the
+    // first try.
+    int size = n * 4;
+    if (coding == Decoder.gzip && n >= 18) {
+      size = ByteData.sublistView(body).getUint32(n - 4, Endian.little);
+    }
+    if (size > _firstBody) size = _firstBody;
+    if (size > _maxWhole) size = _maxWhole;
+    if (size < 64) size = 64;
+    Uint8List out = Uint8List(size);
+    int at = 0;
+    int made = 0;
+    Decoder decoder = Decoder(coding);
+    try {
+      while (true) {
+        int room = out.length - made;
+        // no room: this step can still find the end of the body
+        bool last = room == 0;
+        if (room > _stepMax) room = _stepMax;
+        int result = decoder.step(body, at, n, Decoder.whole, out, made, room);
+        at += decoder.used;
+        made += decoder.made;
+        if (made > _maxWhole) {
+          _decodeError = _eTooBig;
+          return null;
+        }
+        if (result == Decoder.done) {
+          if (made == out.length) return out;
+          return Uint8List.sublistView(out, 0, made);
+        }
+        if (result != Decoder.full) {
+          _decodeError = _eBad;
+          return null;
+        }
+        if (last) {
+          // one over the limit shows that it is too big
+          int more = out.length * 2;
+          if (more > _maxWhole) more = _maxWhole + 1;
+          out = Uint8List(more)..setRange(0, made, out);
+        }
+      }
+    } finally {
+      decoder.close();
+    }
+  }
+
+  int _decodeError = 0;
+
   // ---- the end of a request ----
 
   /// The whole answer of [conn] is there. [clean]: no byte came after it.
@@ -905,11 +1230,23 @@ class _DartEngine implements Wakeable {
     _WholePending req = conn.req! as _WholePending;
     int status = conn.status;
     Uint8List lines = conn.lines;
+    int coding = conn.coding;
     // The server may answer before it has the whole request (eg. 401 or 413
     // for a big body). It then still waits for the other bytes, and would
     // read the next request as those bytes.
-    _release(conn, clean && conn.keep && conn.sent == conn.outLen);
+    _release(conn, clean && conn.keep && !conn.unsent);
     _less();
+    // the connection is in order, also when the body is not
+    if (coding != 0 && body.isNotEmpty) {
+      Uint8List? plain = _decode(coding, body);
+      if (plain != null) {
+        lines = decodedLines(lines);
+        body = plain;
+      } else if (_decodeError != _eBad || status < 300 || status >= 400) {
+        // a redirect is read for its `location`, not for its body
+        return client._failed(req, _decodeError);
+      }
+    }
     req.completer.complete(
       DoxHttpClientResponse._(req.url, status, lines, body)
         .._setSent(req.url, req.method, req.headers, req.body),
@@ -920,7 +1257,7 @@ class _DartEngine implements Wakeable {
   void _finishStream(_DConn conn, _StreamPending req, bool clean) {
     req.onEnd();
     _touched.add(req);
-    bool sent = conn.sent == conn.outLen && !conn.more && !conn.aborted;
+    bool sent = !conn.unsent && !conn.more && !conn.aborted;
     _release(conn, clean && conn.keep && sent);
     _less();
   }
@@ -940,7 +1277,9 @@ class _DartEngine implements Wakeable {
       ..body = null
       ..bodyLen = 0
       ..held = null
-      ..heldLen = 0;
+      ..heldLen = 0
+      ..coding = 0;
+    _endDecoder(conn);
     if (again && !conn.broken) {
       int now = client._clock.elapsedMicroseconds;
       conn.idleSince = now;
@@ -951,6 +1290,16 @@ class _DartEngine implements Wakeable {
       _drop(conn);
     }
     _pump(pool);
+  }
+
+  void _endDecoder(_DConn conn) {
+    Decoder? decoder = conn.decoder;
+    if (decoder == null) return;
+    decoder.close();
+    conn
+      ..decoder = null
+      ..decoded = 0
+      ..rest = null;
   }
 
   /// One request less has no whole answer.
@@ -1004,6 +1353,9 @@ class _DartEngine implements Wakeable {
       }
       conn.race = null;
     }
+    _endDecoder(conn);
+    conn.tls?.close();
+    conn.tls = null;
     if (conn.fd >= 0) {
       c.closer.detach(conn);
       _close(conn.fd);
@@ -1032,8 +1384,12 @@ class _DartEngine implements Wakeable {
   void resume(_StreamPending req) {
     _DConn? conn = req.conn;
     if (conn == null || conn.events != 0) return;
-    _want(conn, conn.sent < conn.outLen ? pollIn | pollOut : pollIn);
-    _soon();
+    // what the decoder holds goes first, see [_inflate]
+    if (conn.rest == null) {
+      _want(conn, conn.unsent ? pollIn | pollOut : pollIn);
+    }
+    if (conn.rest == null && conn.tls == null) return _soon();
+    _look(conn);
   }
 
   // ---- the times ----
@@ -1134,6 +1490,8 @@ class _DartEngine implements Wakeable {
     }
     _pools.clear();
     _touched.clear();
+    _looks.clear();
+    _context?.close();
     if (_busy > 0) {
       _busy = 1;
       _less();

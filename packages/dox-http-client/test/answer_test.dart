@@ -111,7 +111,7 @@ void main() {
     test('content codings', () {
       bool coded(String headers) {
         parse('HTTP/1.1 200 OK\r\n$headers\r\n');
-        return head.coded;
+        return head.coding != 0;
       }
 
       expect(coded('Content-Encoding: GZIP\r\n'), isTrue);
