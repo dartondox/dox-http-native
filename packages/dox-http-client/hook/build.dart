@@ -1,5 +1,13 @@
-// Ships the native library of dox_http_client as a code asset.
+// Ships the native libraries of dox_http_client as code assets: the Rust
+// library, and libdox_client (BoringSSL, zlib-ng and Brotli, see
+// tool/build_native.sh and .ps1) for the Dart engine.
 //
+// libdox_client comes from the `client_lib_path` user define, else from a
+// local build in `build/native/`, else from the GitHub release, in the same
+// way as 1, 2 and 3 below. With none, no asset is added: the Dart engine then
+// has no https:// and no decoding, and says so.
+//
+// The Rust library:
 // Where the library comes from, first match wins:
 // 1. The `lib_path` user define: a path to a ready library (for dev).
 //    In the root pubspec.yaml of the app:
@@ -29,8 +37,9 @@ const int _attempts = 3;
 /// Seconds to wait before the 2nd and the 3rd try.
 const List<int> _waitSeconds = <int>[1, 3];
 
-/// sha256 of each release asset. The release workflow
-/// (.github/workflows/release.yaml) fills it from `SHA256SUMS` of the release:
+/// sha256 of each release asset (`dox_http_client-c-*`: libdox_client). The
+/// release workflow (.github/workflows/release.yaml) fills it from
+/// `SHA256SUMS` of the release:
 /// `dart run tool/native_hashes.dart dox_http_client-v<version>`
 const Map<String, String> _sha256 = <String, String>{
   'dox_http_client-linux-arm64.so':
@@ -48,6 +57,7 @@ const Map<String, String> _sha256 = <String, String>{
 void main(List<String> args) async {
   await build(args, (BuildInput input, BuildOutputBuilder output) async {
     if (!input.config.buildCodeAssets) return;
+    await _addClient(input, output);
     CodeConfig code = input.config.code;
     OS os = code.targetOS;
     Architecture arch = code.targetArchitecture;
@@ -85,8 +95,43 @@ void main(List<String> args) async {
   });
 }
 
-Uri? _given(BuildInput input) {
-  String? path = input.userDefines['lib_path'] as String?;
+/// Adds libdox_client, when there is one for the target.
+Future<void> _addClient(BuildInput input, BuildOutputBuilder output) async {
+  OS os = input.config.code.targetOS;
+  Architecture arch = input.config.code.targetArchitecture;
+  String fileName = os.dylibFileName('dox_client');
+  bool host = os == OS.current && arch == Architecture.current;
+  Uri local = input.packageRoot.resolve('build/native/$fileName');
+  if (host) output.dependencies.add(_watch(input, local));
+  Uri? lib = _given(input, 'client_lib_path');
+  if (lib == null && host && File.fromUri(local).existsSync()) lib = local;
+  if (lib != null) output.dependencies.add(lib);
+  lib ??= await _download(input, os, arch, fileName, part: '-c');
+  if (lib == null) return;
+  output.assets.code.add(
+    CodeAsset(
+      package: input.packageName,
+      name: 'src/native.dart',
+      linkMode: DynamicLoadingBundled(),
+      file: lib,
+    ),
+  );
+}
+
+/// What makes the hook run again when [local] shows up: the file, else the
+/// closest folder above it that exists. A missing file as a dependency would
+/// run the hook on every build.
+Uri _watch(BuildInput input, Uri local) {
+  if (File.fromUri(local).existsSync()) return local;
+  for (String dir in <String>['build/native/', 'build/']) {
+    Uri uri = input.packageRoot.resolve(dir);
+    if (Directory.fromUri(uri).existsSync()) return uri;
+  }
+  return input.packageRoot;
+}
+
+Uri? _given(BuildInput input, [String key = 'lib_path']) {
+  String? path = input.userDefines[key] as String?;
   if (path == null || path.isEmpty) return null;
   File file = File(path);
   if (!file.existsSync()) {
@@ -104,10 +149,11 @@ Future<Uri?> _download(
   BuildInput input,
   OS os,
   Architecture arch,
-  String fileName,
-) async {
+  String fileName, {
+  String part = '',
+}) async {
   String ext = fileName.substring(fileName.lastIndexOf('.'));
-  String asset = 'dox_http_client-${os.name}-${arch.name}$ext';
+  String asset = 'dox_http_client$part-${os.name}-${arch.name}$ext';
   String? hash = _sha256[asset];
   if (hash == null) return null; // no release for this platform (yet)
 
