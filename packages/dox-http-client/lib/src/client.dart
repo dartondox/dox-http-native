@@ -11,12 +11,14 @@ import 'dart:typed_data';
 import 'addresses.dart';
 import 'answer.dart';
 import 'bindings.dart';
+import 'h2/h2.dart';
 import 'libc.dart' as c;
 import 'native.dart';
 import 'poller.dart';
 import 'waker.dart';
 
 part 'dart_engine.dart';
+part 'dart_h2.dart';
 part 'methods.dart';
 part 'multipart.dart';
 part 'request.dart';
@@ -194,6 +196,9 @@ abstract class _Pending {
 
   /// The Dart engine: the connection that has it, or null.
   _DConn? conn;
+
+  /// The Dart engine: the stream that has it, on an HTTP/2 connection.
+  _DStream? stream;
 
   /// The Dart engine: it was sent a second time. Never a third time.
   bool retried = false;
@@ -639,7 +644,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       TlsContext? tls;
       // with no library an https:// request says so
       if (pem.isNotEmpty && hasNative) {
-        tls = TlsContext.create(pem, false);
+        tls = TlsContext.create(pem, http2);
         if (tls == null) {
           throw ArgumentError.value(
             trustedCertificates,
@@ -694,7 +699,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
   }
 
   /// The engine: `rust`, `rustfix` (with the fix of the redirect check) or
-  /// `dart`. The Dart engine has no HTTP/2 yet.
+  /// `dart`.
   static final String _mode = Platform.environment['DOX_ENGINE'] ?? 'rust';
   static final bool _statusFirst = _mode != 'rust';
   _DartEngine? _engine;

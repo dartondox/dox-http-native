@@ -65,7 +65,7 @@ final class AnswerHead {
   /// case.
   Uint8List lines = Uint8List(0);
 
-  final Uint8List _out = Uint8List(maxHead + 2);
+  late final Uint8List _out = Uint8List(maxHead + 2);
 
   // the facts about the body in the headers
   int _length = -1;
@@ -219,6 +219,22 @@ final class AnswerHead {
   }
 
   static const String _http = 'HTTP/1.1 999';
+
+  /// For HTTP/2, which has the headers in another form: call [begin], then
+  /// [field] for each header line b[start, end) with the value at [value].
+  /// Then [length] and [coding] are those of the answer. False: a bad length.
+  void begin() {
+    _length = length = -1;
+    _codings = coding = 0;
+  }
+
+  bool field(Uint8List b, int start, int value, int end) {
+    if (_header(b, start, value, end, false) != 0) return false;
+    length = _length;
+    // more than one coding (rare) stays as it is
+    if (_codings > 1) coding = 0;
+    return true;
+  }
 
   /// Looks at the header out[start, end), whose value is at [value].
   int _header(Uint8List out, int start, int value, int end, bool folded) {
