@@ -55,6 +55,8 @@ jobs:
       - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
         with:
           sdk: stable
+      # dox_convert and dox_io of the dox repo, see the script
+      - run: ci/use-siblings.sh
       - name: Dart checks
         run: |
           dart pub get
@@ -62,6 +64,7 @@ jobs:
           dart analyze --fatal-infos .
       # the checks of pub.dev (eg. a private key in a file), so a release
       # does not fail at the publish step
+      # (pubspec_overrides.yaml gives a hint here, and a hint is not an error)
       - name: Publish dry run
         run: |
           for p in packages/dox-http-native packages/dox-http-client; do
@@ -128,7 +131,9 @@ jobs:
           ../tool/check_linux_lib.sh target/release/libdox_http_native.so "$GLIBC"
       - name: Resolve the workspace
         if: matrix.part != 'rust'
-        run: dart pub get
+        run: |
+          ci/use-siblings.sh
+          dart pub get
       - name: Dart tests
         if: matrix.part != 'rust'
         working-directory: packages/dox-http-native
@@ -170,7 +175,7 @@ jobs:
         run: |
           if [ "$EVENT" != pull_request ] ||
             gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename' |
-              grep -qE '^(packages/dox-http-client/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yaml$)'; then
+              grep -qE '^(packages/dox-http-client/|ci/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yaml$)'; then
             echo client=true >> "$GITHUB_OUTPUT"
           else
             echo client=false >> "$GITHUB_OUTPUT"
@@ -213,7 +218,9 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/libdox_http_client.so target/release/
           ../tool/check_linux_lib.sh target/release/libdox_http_client.so "$GLIBC"
       - name: Resolve the workspace
-        run: dart pub get
+        run: |
+          ci/use-siblings.sh
+          dart pub get
       # THIRD_PARTY_NOTICES must list the crates of native/Cargo.lock
       - name: Check the third party notices
         working-directory: packages/dox-http-client
@@ -277,6 +284,7 @@ jobs:
           else
             tool/build_native.sh build/native
           fi
+      - run: ../../ci/use-siblings.sh
       - run: dart pub get
       # the HTTPS tests make their certificates with openssl
       - name: Dart tests
@@ -316,6 +324,7 @@ jobs:
       - name: Start the server
         working-directory: packages/dox-http-native
         run: |
+          ../../ci/use-siblings.sh
           dart pub get
           dart run tool/h2spec_server.dart 8080 > server.log 2>&1 &
           dart run tool/h2spec_server.dart 8443 --tls > tls.log 2>&1 &
@@ -368,6 +377,7 @@ jobs:
       - name: Start the server
         working-directory: packages/dox-http-native
         run: |
+          ../../ci/use-siblings.sh
           dart pub get
           dart run tool/autobahn_server.dart 9001 > server.log 2>&1 &
           for _ in $(seq 60); do

@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dox_http_client/src/h2/hpack.dart';
+import 'package:dox_io/hpack.dart';
 
 /// The bytes of one HTTP/2 frame.
 Uint8List frame(int type, int flags, int stream, [List<int> payload = none]) {
@@ -39,7 +39,7 @@ Uint8List block(List<String> fields) {
     // not the colon at the start of `:status`
     int colon = field.indexOf(': ', 1);
     Uint8List text = utf8.encode(field);
-    at = writeField(out, at, text, 0, colon, colon + 2, text.length);
+    at = HpackBytes.writeField(out, at, text, 0, colon, colon + 2, text.length);
   }
   return Uint8List.sublistView(out, 0, at);
 }
@@ -52,9 +52,7 @@ class BlockReader {
   List<String> read(List<int> block) {
     _fields.clear();
     Uint8List bytes = Uint8List.fromList(block);
-    if (!_decoder.decode(bytes, 0, bytes.length, _fields, 65536)) {
-      throw StateError('too many fields');
-    }
+    _decoder.decode(bytes, 0, bytes.length, _fields);
     return <String>[
       for (int i = 0; i < _fields.count; i++)
         '${_text(i * 4)}: ${_text(i * 4 + 2)}',

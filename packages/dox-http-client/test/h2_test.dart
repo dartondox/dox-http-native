@@ -3,7 +3,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dox_http_client/src/h2/h2.dart';
-import 'package:dox_http_client/src/h2/hpack.dart';
+import 'package:dox_io/hpack.dart';
 import 'package:test/test.dart';
 
 import '_frames.dart';

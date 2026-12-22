@@ -8,14 +8,17 @@ import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dox_convert/dox_utf8.dart';
+import 'package:dox_convert/json_reader.dart';
+import 'package:dox_io/libc.dart' as c;
+import 'package:dox_io/poller.dart';
+import 'package:dox_io/waker.dart';
+
 import 'addresses.dart';
 import 'answer.dart';
 import 'bindings.dart';
 import 'h2/h2.dart';
-import 'libc.dart' as c;
 import 'native.dart';
-import 'poller.dart';
-import 'waker.dart';
 
 part 'dart_engine.dart';
 part 'dart_h2.dart';
@@ -1605,7 +1608,7 @@ class DoxHttpClient with DoxHttpMethods implements Finalizable {
       if (hasBody) head.write('content-length: ${payload?.length ?? 0}\r\n');
     }
     head.write('\r\n');
-    Uint8List start = utf8.encode(head.toString());
+    Uint8List start = DoxUtf8.encode(head.toString());
     if (payload == null || payload.isEmpty) return start;
     return Uint8List(start.length + payload.length)
       ..setRange(0, start.length, start)

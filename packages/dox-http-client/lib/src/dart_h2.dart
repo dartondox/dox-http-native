@@ -211,7 +211,10 @@ extension _DartEngineH2 on _DartEngine {
       conn.waits = tls.waits;
       if (conn.waits) break;
     }
-    _want(conn, conn.waits && !conn.broken ? pollIn | pollOut : pollIn);
+    _want(
+      conn,
+      conn.waits && !conn.broken ? c.epollIn | c.epollOut : c.epollIn,
+    );
   }
 
   /// Reads [conn] once, with [buf]. False: nothing was there.

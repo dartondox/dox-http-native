@@ -205,7 +205,7 @@ class _DPool {
 /// Code of the user (a listener, the source of a body) can run inside of the
 /// calls to a [_StreamPending]. It can start or stop requests and close the
 /// client: after such a call, the state of the connection is checked again.
-class _DartEngine implements Wakeable {
+class _DartEngine {
   _DartEngine(
     this.client,
     int maxPerHost,
@@ -216,9 +216,7 @@ class _DartEngine implements Wakeable {
       _maxWhole = maxBody <= 0 || maxBody > _bodyLimit ? _bodyLimit : maxBody,
       _maxStream = maxBody <= 0 ? noLimit : maxBody,
       _idleTime = idleTimeout.inMicroseconds {
-    _waker = Waker.get();
-    _poller = Poller(event: _waker.wakeEvent);
-    _waker.join(_poller, this);
+    _waker = _wakerOf(WeakReference<_DartEngine>(this), _poller);
     _collected.attach(this, (_waker, _poller), detach: this);
   }
 
@@ -227,13 +225,25 @@ class _DartEngine implements Wakeable {
   /// Null before the first `https://` connection of a client with no
   /// certificates of its own.
   TlsContext? _context;
+  final Poller _poller = Poller();
   late final Waker _waker;
-  late final Poller _poller;
+
+  /// The waker does not hold the engine: a client that nobody uses can be
+  /// collected.
+  static Waker _wakerOf(WeakReference<_DartEngine> engine, Poller poller) =>
+      Waker(
+        poller,
+        () => engine.target?._onWake(),
+        onDue: () => engine.target?._onDue(),
+      );
 
   /// For a client that was collected. The finalizers of its connections
   /// close them.
   static final Finalizer<(Waker, Poller)> _collected =
-      Finalizer<(Waker, Poller)>(((Waker, Poller) of) => of.$1.leave(of.$2));
+      Finalizer<(Waker, Poller)>(((Waker, Poller) of) {
+        of.$1.stop();
+        of.$2.close();
+      });
 
   final int _maxPerHost;
 
@@ -265,7 +275,7 @@ class _DartEngine implements Wakeable {
   /// A tick runs, or a timer for one does.
   bool _ticking = false;
 
-  /// The waker will call [onWake].
+  /// The waker will call [_onWake].
   bool _armed = false;
 
   /// The first time that something is due, in microseconds of the clock of
@@ -501,17 +511,17 @@ class _DartEngine implements Wakeable {
   int _dial(_DConn conn, InternetAddress address) {
     Uint8List raw = address.rawAddress;
     if (raw.length != 4 && raw.length != 16) return -1;
-    int fd = c.socket(raw.length);
+    int fd = c.dialSocket(raw);
     if (fd < 0) return -1;
     conn.born = _turn;
     // Windows does not tell of a connect that ended before
-    if (c.isWindows) _poller.set(fd, 0, pollIn | pollOut);
+    if (c.isWindows) _poller.set(fd, c.epollIn | c.epollOut, add: true);
     if (!c.connect(fd, raw, conn.pool.port)) {
       _poller.remove(fd);
-      c.close(fd);
+      c.closeSocket(fd);
       return -1;
     }
-    if (!c.isWindows) _poller.set(fd, 0, pollIn | pollOut);
+    if (!c.isWindows) _poller.set(fd, c.epollIn | c.epollOut, add: true);
     _conns[fd] = conn;
     return fd;
   }
@@ -521,13 +531,13 @@ class _DartEngine implements Wakeable {
     c.closer.attach(conn, c.token(fd), detach: conn);
     conn
       ..fd = fd
-      ..events = pollIn | pollOut;
+      ..events = c.epollIn | c.epollOut;
   }
 
   void _close(int fd) {
     _conns.remove(fd);
     _poller.remove(fd);
-    c.close(fd);
+    c.closeSocket(fd);
   }
 
   /// Starts the next address of the race of [conn]. The request fails when
@@ -560,7 +570,7 @@ class _DartEngine implements Wakeable {
 
   /// An event of the socket [fd] of a connection that connects.
   void _dialed(_DConn conn, int fd, int events) {
-    int state = c.dial(fd, events & (pollErr | pollHup) != 0);
+    int state = c.dialState(fd, events & (c.epollErr | c.epollHup) != 0);
     if (state == 0) return;
     _DRace? race = conn.race;
     if (race == null) {
@@ -632,7 +642,7 @@ class _DartEngine implements Wakeable {
         }
         if (result & Tls.held != 0 && !conn.closed) _look(conn);
       case TlsResult.wait:
-        _want(conn, tls.waits ? pollIn | pollOut : pollIn);
+        _want(conn, tls.waits ? c.epollIn | c.epollOut : c.epollIn);
       case TlsResult.failed:
         _lost(conn, _eTls);
       case TlsResult.unreached:
@@ -725,7 +735,10 @@ class _DartEngine implements Wakeable {
     }
     conn.sent = sent;
     conn.wrote += sent - start;
-    _want(conn, sent < length && !conn.broken ? pollIn | pollOut : pollIn);
+    _want(
+      conn,
+      sent < length && !conn.broken ? c.epollIn | c.epollOut : c.epollIn,
+    );
   }
 
   /// [_flush] through TLS. [_DConn.sent] is what TLS took.
@@ -744,12 +757,19 @@ class _DartEngine implements Wakeable {
       if (conn.waits || conn.sent == conn.outLen) break;
     }
     conn.wrote += conn.sent - start;
-    _want(conn, conn.unsent && !conn.broken ? pollIn | pollOut : pollIn);
+    _want(
+      conn,
+      conn.unsent && !conn.broken ? c.epollIn | c.epollOut : c.epollIn,
+    );
   }
 
   void _want(_DConn conn, int events) {
     if (conn.events == events) return;
-    _poller.set(conn.fd, conn.events, events);
+    if (events == 0) {
+      _poller.ignore(conn.fd);
+    } else {
+      _poller.set(conn.fd, events, add: conn.events == 0);
+    }
     conn.events = events;
   }
 
@@ -852,7 +872,7 @@ class _DartEngine implements Wakeable {
         ..out = _noLines
         ..outLen = 0
         ..sent = 0;
-      if (!conn.connecting) _want(conn, conn.events & ~pollOut);
+      if (!conn.connecting) _want(conn, conn.events & ~c.epollOut);
     } else if (req.flags & DoxHttpClient._chunked != 0 && !conn.broken) {
       conn.framing += 5;
       _append(conn, Uint8List.fromList('0\r\n\r\n'.codeUnits), false);
@@ -864,11 +884,10 @@ class _DartEngine implements Wakeable {
 
   void _arm() {
     _armed = true;
-    _waker.arm(_poller);
+    _waker.arm();
   }
 
-  @override
-  void onWake() {
+  void _onWake() {
     _armed = false;
     if (!_ticking) _tick();
   }
@@ -899,11 +918,11 @@ class _DartEngine implements Wakeable {
         } else if (conn.shaking) {
           _shake(conn);
         } else if (conn.h2 != null) {
-          if (events & pollOut != 0) _mark(conn);
-          if (events & ~pollOut != 0) _h2Read(conn, _buf);
+          if (events & c.epollOut != 0) _mark(conn);
+          if (events & ~c.epollOut != 0) _h2Read(conn, _buf);
         } else {
-          if (events & pollOut != 0 && conn.unsent) _write(conn);
-          if (events & ~pollOut != 0 && !conn.closed) _read(conn);
+          if (events & c.epollOut != 0 && conn.unsent) _write(conn);
+          if (events & ~c.epollOut != 0 && !conn.closed) _read(conn);
         }
       }
       if (_looks.isNotEmpty) _lookAgain();
@@ -1261,7 +1280,7 @@ class _DartEngine implements Wakeable {
         if (conn.rest == null) return;
         // the socket was left alone for these bytes
         conn.rest = null;
-        _want(conn, conn.unsent ? pollIn | pollOut : pollIn);
+        _want(conn, conn.unsent ? c.epollIn | c.epollOut : c.epollIn);
         if (conn.tls != null) _look(conn);
       case _stepFull:
         // [resume] goes on
@@ -1526,7 +1545,7 @@ class _DartEngine implements Wakeable {
     if (conn == null || conn.events != 0) return;
     // what the decoder holds goes first, see [_inflate]
     if (conn.rest == null) {
-      _want(conn, conn.unsent ? pollIn | pollOut : pollIn);
+      _want(conn, conn.unsent ? c.epollIn | c.epollOut : c.epollIn);
     }
     if (conn.rest == null && conn.tls == null) return _soon();
     _look(conn);
@@ -1542,8 +1561,7 @@ class _DartEngine implements Wakeable {
 
   /// Fails the requests that are over their timeout, starts the next address
   /// of a race and closes the connections that are idle for too long.
-  @override
-  void onDue() {
+  void _onDue() {
     if (client._closed) return;
     int now = client._clock.elapsedMicroseconds;
     if (_due > now) {
@@ -1654,7 +1672,8 @@ class _DartEngine implements Wakeable {
       _busy = 1;
       _less();
     }
-    _waker.leave(_poller);
+    _waker.stop();
+    _poller.close();
     for (_Pending req in open) {
       req.stream = null;
       client._fail(req, DoxHttpFailure.clientClosed);

@@ -1,3 +1,7 @@
+## Unreleased
+
+- Faster: `json()`, `jsonAs()`, `body`, `bytesToString()` and the text bodies of requests use the JSON and UTF-8 code of `dox_core`. This code is now in the package `dox_convert`. The results do not change.
+
 ## 0.0.10
 
 - New: request objects with the same members as those of `package:http`. Code for `package:http` works when you change only the names. `DoxHttpRequest` (`body`, `bodyBytes`, `bodyFields`), `DoxHttpStreamedRequest` (`sink`), `DoxHttpMultipartRequest` (`fields`, `files`) and `DoxHttpMultipartFile` (`fromBytes`, `fromString`, `fromPath`) are new. `DoxHttpBaseRequest` is their base class. `send({client})` gives a `DoxHttpClientStreamedResponse`.

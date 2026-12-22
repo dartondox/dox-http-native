@@ -1,8 +1,9 @@
 import 'dart:collection';
 import 'dart:typed_data';
 
+import 'package:dox_io/hpack.dart';
+
 import '../answer.dart';
-import 'hpack.dart';
 
 // HTTP/2 (RFC 9113) for the client. One [H2] has the state of one connection.
 // It has no socket: [H2.recv] takes the bytes of the server, [H2.out] gets the
@@ -332,17 +333,31 @@ final class H2 {
     Uint8List b = out;
     int method = request.indexOf(0x20);
     if (_is(request, 0, method, 'GET')) {
-      o = writeStatic(b, o, 2);
+      o = HpackBytes.writeStatic(b, o, 2);
     } else if (_is(request, 0, method, 'POST')) {
-      o = writeStatic(b, o, 3);
+      o = HpackBytes.writeStatic(b, o, 3);
     } else {
-      o = writeNamed(b, o, hpackMethod, request, 0, method);
+      o = HpackBytes.writeNamed(b, o, HpackBytes.method, request, 0, method);
     }
     // :scheme https
-    o = writeStatic(b, o, 7);
-    o = writeNamed(b, o, hpackAuthority, request, host, hostEnd);
+    o = HpackBytes.writeStatic(b, o, 7);
+    o = HpackBytes.writeNamed(
+      b,
+      o,
+      HpackBytes.authority,
+      request,
+      host,
+      hostEnd,
+    );
     // the line ends with ` HTTP/1.1`
-    o = writeNamed(b, o, hpackPath, request, method + 1, lineEnd - 9);
+    o = HpackBytes.writeNamed(
+      b,
+      o,
+      HpackBytes.path,
+      request,
+      method + 1,
+      lineEnd - 9,
+    );
     p = lineEnd + 2;
     while (p < length - 2) {
       int end = _lineEnd(request, p);
@@ -353,7 +368,7 @@ final class H2 {
         while (to > from && _isSpace(request[to - 1])) {
           to--;
         }
-        o = writeField(b, o, request, p, colon, from, to);
+        o = HpackBytes.writeField(b, o, request, p, colon, from, to);
       }
       p = end + 2;
     }
@@ -837,9 +852,11 @@ final class H2 {
   /// decoded too: the table of the connection needs each block.
   int _onBlock(int stream, bool end, Uint8List b, int p, int to) {
     HpackFields fields = _fields..clear();
-    bool good;
+    bool good = true;
     try {
-      good = _hpack.decode(b, p, to, fields, maxHead);
+      _hpack.decode(b, p, to, fields);
+    } on HpackTooLarge {
+      good = false;
     } on HpackException {
       return _compressionError;
     }

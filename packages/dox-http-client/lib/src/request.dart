@@ -577,9 +577,9 @@ class DoxHttpRequest extends DoxHttpBaseRequest {
   /// With no `content-type` header, setting it sets `content-type` to
   /// `text/plain; charset=<encoding>`. A text or XML `content-type` with
   /// no `charset` gets the `charset` of [encoding].
-  String get body => encoding.decode(_bodyBytes);
+  String get body => _decodeAs(encoding, _bodyBytes);
   set body(String value) {
-    bodyBytes = encoding.encode(value);
+    bodyBytes = _encodeAs(encoding, value);
     String? type = headers['content-type'];
     if (type == null) {
       headers['content-type'] = 'text/plain; charset=${encoding.name}';

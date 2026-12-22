@@ -3,3 +3,5 @@
 pubspec.lock
 target/
 dist/
+# made by ci/use-siblings.sh
+pubspec_overrides.yaml

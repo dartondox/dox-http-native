@@ -228,11 +228,6 @@ class _Built {
   }
 }
 
-/// Bytes to JSON in one pass, with no `String` of the whole body between.
-final Converter<List<int>, Object?> _utf8Json = const Utf8Decoder().fuse(
-  const JsonDecoder(),
-);
-
 /// The answer to a request of a [DoxHttpClient].
 class DoxHttpClientResponse extends DoxHttpClientResponseHead {
   /// Builds an answer with a text body, eg. for a test, like `Response` of
@@ -286,7 +281,9 @@ class DoxHttpClientResponse extends DoxHttpClientResponseHead {
     Uri? url,
     _Built built,
   ) : bodyBytes = bytes == null
-          ? _asBytes(_encodingOf(built.headers['content-type']).encode(text))
+          ? _asBytes(
+              _encodeAs(_encodingOf(built.headers['content-type']), text),
+            )
           : _asBytes(bytes),
       super._build(url, statusCode, built, request);
 
@@ -324,7 +321,7 @@ class DoxHttpClientResponse extends DoxHttpClientResponseHead {
     if (identical(_encodingOf(headers['content-type']), latin1)) {
       return latin1.decode(bodyBytes);
     }
-    return utf8.decode(bodyBytes, allowMalformed: true);
+    return DoxUtf8.decode(bodyBytes, allowMalformed: true);
   }
 
   /// The body as a JSON object.
@@ -335,7 +332,7 @@ class DoxHttpClientResponse extends DoxHttpClientResponseHead {
   // ponytail: decodes on this isolate; the Future leaves room to move big
   // bodies to another isolate later without an API change.
   Future<Map<String, dynamic>> json() async {
-    Object? value = _utf8Json.convert(bodyBytes);
+    Object? value = JsonReader.decode(bodyBytes);
     if (value is Map<String, dynamic>) return value;
     throw FormatException(
       'The body is not a JSON object: ${value.runtimeType}',
@@ -425,8 +422,9 @@ class DoxHttpClientStreamedResponse extends DoxHttpClientResponseHead {
   /// Reads the whole [body] as text in [encoding]. Like package:http it
   /// does not look at the `content-type`, and bytes that are not correct
   /// fail with a [FormatException].
-  Future<String> bytesToString([Encoding encoding = utf8]) {
-    return encoding.decodeStream(body);
+  Future<String> bytesToString([Encoding encoding = utf8]) async {
+    if (!identical(encoding, utf8)) return encoding.decodeStream(body);
+    return DoxUtf8.decode(await toBytes());
   }
 
   /// The [body] as text in [encoding], in parts.
@@ -455,5 +453,13 @@ Uint8List _encodeText(String text, String? type) {
       // released versions sent UTF-8 here, and did not fail
     }
   }
-  return utf8.encode(text);
+  return DoxUtf8.encode(text);
 }
+
+/// [text] in [encoding].
+List<int> _encodeAs(Encoding encoding, String text) =>
+    identical(encoding, utf8) ? DoxUtf8.encode(text) : encoding.encode(text);
+
+/// The text of [bytes] in [encoding].
+String _decodeAs(Encoding encoding, List<int> bytes) =>
+    identical(encoding, utf8) ? DoxUtf8.decode(bytes) : encoding.decode(bytes);

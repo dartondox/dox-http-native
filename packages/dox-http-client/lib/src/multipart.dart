@@ -45,11 +45,11 @@ class DoxHttpMultipartRequest extends DoxHttpBaseRequest {
     for (MapEntry<String, String> field in fields.entries) {
       length +=
           around +
-          utf8.encode(_fieldHeader(field.key, field.value)).length +
-          utf8.encode(field.value).length;
+          DoxUtf8.encode(_fieldHeader(field.key, field.value)).length +
+          DoxUtf8.encode(field.value).length;
     }
     for (DoxHttpMultipartFile file in files) {
-      length += around + utf8.encode(_fileHeader(file)).length + file.length;
+      length += around + DoxUtf8.encode(_fileHeader(file)).length + file.length;
     }
     // `--boundary--\r\n`
     return length + boundary.length + 6;
@@ -72,20 +72,20 @@ class DoxHttpMultipartRequest extends DoxHttpBaseRequest {
   }
 
   Stream<List<int>> _body() async* {
-    Uint8List separator = utf8.encode('--$boundary\r\n');
+    Uint8List separator = DoxUtf8.encode('--$boundary\r\n');
     for (MapEntry<String, String> field in fields.entries) {
       yield separator;
-      yield utf8.encode(_fieldHeader(field.key, field.value));
-      yield utf8.encode(field.value);
+      yield DoxUtf8.encode(_fieldHeader(field.key, field.value));
+      yield DoxUtf8.encode(field.value);
       yield _crlf;
     }
     for (DoxHttpMultipartFile file in files) {
       yield separator;
-      yield utf8.encode(_fileHeader(file));
+      yield DoxUtf8.encode(_fileHeader(file));
       yield* file.finalize();
       yield _crlf;
     }
-    yield utf8.encode('--$boundary--\r\n');
+    yield DoxUtf8.encode('--$boundary--\r\n');
   }
 
   static final Uint8List _crlf = Uint8List.fromList(<int>[13, 10]);
@@ -203,7 +203,7 @@ class DoxHttpMultipartFile {
     }
     return DoxHttpMultipartFile.fromBytes(
       field,
-      encoding.encode(value),
+      _encodeAs(encoding, value),
       filename: filename,
       contentType: parts.join('; '),
     );
