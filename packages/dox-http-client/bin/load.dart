@@ -41,7 +41,11 @@ Future<List<Object>> work(List<String> a) async {
   int loops = int.parse(a[1]) ~/ int.parse(a[3]);
   if (loops == 0) loops = 1;
   int size = int.parse(a[4]);
-  DoxHttpClient client = DoxHttpClient();
+  String? ca = Platform.environment['CA'];
+  DoxHttpClient client = DoxHttpClient(
+    http2: Platform.environment['H2'] == '1',
+    trustedCertificates: ca == null ? null : File(ca).readAsStringSync(),
+  );
   Stopwatch w = Stopwatch()..start();
   // warm up 1 s, then measure
   int start = 1000000;
