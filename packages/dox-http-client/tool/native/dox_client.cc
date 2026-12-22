@@ -482,7 +482,7 @@ static bool Flush(doxc_tls *t) {
     size_t left = t->out_end - t->out_at;
 #ifdef _WIN32
     // Windows takes all of a big send at once:
-    // see _wsSendMax in libc.dart of dox_io
+    // see sendPart in libc.dart of dox_io
     int size = left < 65536 ? static_cast<int>(left) : 65536;
     int n = send(static_cast<SOCKET>(t->fd),
                  reinterpret_cast<const char *>(t->out + t->out_at), size, 0);

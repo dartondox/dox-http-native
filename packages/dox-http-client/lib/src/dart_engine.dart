@@ -715,7 +715,7 @@ class _DartEngine {
     int length = conn.outLen;
     Uint8List out = conn.out;
     while (sent < length && !conn.broken) {
-      int n = c.send(
+      int n = c.sendPart(
         conn.fd,
         sent == 0 && length == out.length
             ? out
