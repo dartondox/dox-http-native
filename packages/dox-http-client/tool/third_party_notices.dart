@@ -1,6 +1,7 @@
-// Writes THIRD_PARTY_NOTICES: the licenses of the Rust crates that are
-// compiled into the native library. Run it in packages/dox-http-client after a
-// change of native/Cargo.toml or native/Cargo.lock:
+// Writes THIRD_PARTY_NOTICES: the licenses of the Rust crates and of the C
+// libraries that are compiled into the native libraries. Run it in
+// packages/dox-http-client after a change of native/Cargo.toml,
+// native/Cargo.lock, a tag in tool/build_native.sh or tool/roots.dart:
 //
 //   dart run tool/third_party_notices.dart
 //
@@ -10,6 +11,10 @@
 // (not build or dev) dependencies, and leaves out proc-macro crates: they
 // run at build time and are not in the library. For each crate it copies
 // the license files of the crate package (LICENSE*, COPYING*, NOTICE*).
+//
+// The licenses of the C libraries are in tool/native/licenses. The build
+// script fails when one is not that of the source it builds, and this
+// program when the two build scripts do not have the same tags.
 import 'dart:convert';
 import 'dart:io';
 
@@ -26,16 +31,18 @@ const String output = 'THIRD_PARTY_NOTICES';
 const String header = '''
 THIRD PARTY NOTICES
 
-The native library of dox_http_client (libdox_http_client.so,
-libdox_http_client.dylib, dox_http_client.dll) contains code and data of
-the projects below. Their licenses and copyright notices follow.
+The native libraries of dox_http_client contain code and data of the
+projects below: libdox_http_client.so, libdox_http_client.dylib and
+dox_http_client.dll those of "Rust crates", libdox_client.so,
+libdox_client.dylib and dox_client.dll those of "C libraries". Their
+licenses and copyright notices follow.
 
 dox_http_client itself is under the MIT license (see LICENSE).
 
-The root certificates in the library come from the webpki-roots crate.
+The root certificates in the libraries come from the webpki-roots crate.
 That crate takes them from the Common CA Database of Mozilla, under the
 Community Data License Agreement Permissive 2.0 (CDLA-Permissive-2.0). The
-full text is in the webpki-roots section below.
+full text is in the webpki-roots sections below.
 
 ===============================================================================
 Rust crates
@@ -146,6 +153,8 @@ Future<void> main(List<String> args) async {
     }
   }
 
+  _clibraries(out);
+
   if (missing.isNotEmpty) {
     stderr.writeln('no license file in the crate package: $missing');
     exit(1);
@@ -163,7 +172,81 @@ Future<void> main(List<String> args) async {
     return;
   }
   file.writeAsStringSync(text);
-  print('wrote ${crates.length} crates to $output');
+  print('wrote ${crates.length} crates and the C libraries to $output');
+}
+
+/// The parts of libdox_client: the file of the license, the name, the license
+/// and the source.
+const List<(String, String, String, String)> _parts =
+    <(String, String, String, String)>[
+      (
+        'boringssl',
+        'BoringSSL',
+        'Apache-2.0 and others',
+        'https://boringssl.googlesource.com/boringssl',
+      ),
+      (
+        'fiat',
+        'fiat-crypto (in BoringSSL)',
+        'Apache-2.0 OR MIT OR BSD-1-Clause',
+        'https://github.com/mit-plv/fiat-crypto',
+      ),
+      ('zlib-ng', 'zlib-ng', 'Zlib', 'https://github.com/zlib-ng/zlib-ng'),
+      ('brotli', 'brotli', 'MIT', 'https://github.com/google/brotli'),
+      (
+        'webpki-roots',
+        'webpki-roots',
+        'CDLA-Permissive-2.0',
+        'https://github.com/rustls/webpki-roots',
+      ),
+    ];
+
+void _clibraries(StringBuffer out) {
+  String bash = File('tool/build_native.sh').readAsStringSync();
+  String windows = File('tool/build_native.ps1').readAsStringSync();
+  String tag(String name) {
+    String value = RegExp(
+      '^${name}_TAG=(.+)\$',
+      multiLine: true,
+    ).firstMatch(bash)![1]!;
+    String sha = RegExp(
+      '^${name}_SHA=(.+)\$',
+      multiLine: true,
+    ).firstMatch(bash)![1]!;
+    if (!windows.contains("'$value'") || !windows.contains("'$sha'")) {
+      stderr.writeln('build_native.ps1 has another tag or commit of $name');
+      exit(1);
+    }
+    return value;
+  }
+
+  String roots = RegExp(r"const String version = '(.+)';")
+      .firstMatch(File('tool/roots.dart').readAsStringSync())![1]!;
+  Map<String, String> versions = <String, String>{
+    'boringssl': tag('SSL'),
+    'fiat': tag('SSL'),
+    'zlib-ng': tag('ZLIB'),
+    'brotli': tag('BROTLI'),
+    'webpki-roots': roots,
+  };
+  out
+    ..writeln()
+    ..writeln('=' * 79)
+    ..writeln('C libraries')
+    ..writeln('=' * 79);
+  for ((String, String, String, String) part in _parts) {
+    out
+      ..writeln()
+      ..writeln('-' * 79)
+      ..writeln('${part.$2} ${versions[part.$1]}')
+      ..writeln('License: ${part.$3}')
+      ..writeln('Source: ${part.$4}')
+      ..writeln('-' * 79)
+      ..writeln()
+      ..writeln(
+        File('tool/native/licenses/${part.$1}').readAsStringSync().trimRight(),
+      );
+  }
 }
 
 List<File> _licenseFiles(Map<String, dynamic> package) {
