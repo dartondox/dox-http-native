@@ -88,13 +88,22 @@ bool connect(int fd, Uint8List raw, int port) {
   a[2] = port >> 8;
   a[3] = port & 0xff;
   a.setAll(raw.length == 16 ? 8 : 4, raw);
-  // Twice for an error that is not "goes on": VM code between the call and
-  // the read can change errno. The second call says the same.
+  // VM code between the call and the read can change the error. A second
+  // call says the same.
+  if (isWindows) {
+    // Only a Winsock code is an answer. With none after some calls, the
+    // connect goes on: [dial] finds one that failed.
+    for (int i = 0; i < 4; i++) {
+      if (_wsConnect(fd, a.address, size) == 0) return true;
+      int error = _wsaGetLastError();
+      if (_dialing.contains(error)) return true;
+      if (error >= 10000 && error <= 11999) return false;
+    }
+    return true;
+  }
   for (int i = 0; i < 2; i++) {
-    int rc = isWindows
-        ? _wsConnect(fd, a.address, size)
-        : _connect(fd, a.address, size);
-    if (rc == 0 || _dialing.contains(lastError())) return true;
+    if (_connect(fd, a.address, size) == 0) return true;
+    if (_dialing.contains(lastError())) return true;
   }
   return false;
 }
@@ -136,10 +145,16 @@ int recv(int fd, Uint8List buf, int n) {
   return got;
 }
 
+/// Windows takes all bytes of a send while its buffer has any room, also 100
+/// MB. Then nobody knows what the server did not read yet, and an upload has
+/// no backpressure. So one call gives it at most this many.
+const int _wsSendMax = 64 * 1024;
+
 /// Bytes of [data] sent, or -1 and [errno].
 int send(int fd, Uint8List data) {
   if (isWindows) {
-    int sent = _wsSend(fd, data.address, data.length, 0);
+    int length = data.length < _wsSendMax ? data.length : _wsSendMax;
+    int sent = _wsSend(fd, data.address, length, 0);
     if (sent < 0) _wsFailed(fd);
     return sent;
   }
