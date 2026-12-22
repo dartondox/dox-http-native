@@ -220,6 +220,9 @@ class _DartEngine implements Wakeable {
   static const int _bufSize = 1 << 18;
   final Uint8List _buf = Uint8List(_bufSize);
 
+  /// macOS and Windows take no length over 31 bits
+  static const int _readMax = 1 << 30;
+
   /// for the look at an idle connection
   final Uint8List _one = Uint8List(1);
   final AnswerHead _head = AnswerHead();
@@ -726,10 +729,11 @@ class _DartEngine implements Wakeable {
   /// The body of a whole answer goes from the socket to its place.
   void _readBody(_DConn conn, Uint8List body) {
     int have = conn.bodyLen;
+    int left = body.length - have;
     int n = c.recv(
       conn.fd,
       Uint8List.sublistView(body, have),
-      body.length - have,
+      left < _readMax ? left : _readMax,
     );
     if (n <= 0) return _noBytes(conn, n);
     have += n;

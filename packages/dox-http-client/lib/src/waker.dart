@@ -241,9 +241,11 @@ final class Waker implements Finalizable {
           n = _epollWait(outer, buf, _maxWait, ms);
         }
         if (n < 0) {
-          // A signal (the JIT profiler sends many). Other errors would come
-          // each time: then it must not spin.
-          if (++errors > 1000) sleep(const Duration(milliseconds: 50));
+          // A signal is no error (the JIT profiler sends many). Another one
+          // would come each time: then it must not spin.
+          if (c.lastError() != c.eIntr && ++errors > 1000) {
+            sleep(const Duration(milliseconds: 50));
+          }
           continue;
         }
         errors = 0;

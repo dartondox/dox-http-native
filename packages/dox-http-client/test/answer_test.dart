@@ -253,7 +253,7 @@ void main() {
         check(wire, ('error', answerBad));
       }
       check('1' * 1026, ('error', answerBad));
-      check('0\r\nx: ${'y' * 66000}', ('error', answerBad));
+      expect(read('0\r\nx: ${'y' * 66000}', 1000), ('error', answerBad));
     });
 
     test('the limit, in one chunk and in two', () {

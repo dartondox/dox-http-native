@@ -94,7 +94,7 @@ bool connect(int fd, Uint8List raw, int port) {
     int rc = isWindows
         ? _wsConnect(fd, a.address, size)
         : _connect(fd, a.address, size);
-    if (rc == 0 || _dialing.contains(_errorNow())) return true;
+    if (rc == 0 || _dialing.contains(lastError())) return true;
   }
   return false;
 }
@@ -155,8 +155,10 @@ int send(int fd, Uint8List data) {
 int errno() => _saved;
 int _saved = 0;
 
-/// not cached: errno is per thread, and an isolate may move to another one
-int _errorNow() => isWindows
+/// The error of the last call on this thread. VM code can change it, so
+/// use it only where a wrong value does no harm. Not cached: an isolate may
+/// move to another thread.
+int lastError() => isWindows
     ? _wsaGetLastError()
     : (isMac ? _errorMac() : _errnoLocation()).value;
 
@@ -167,7 +169,7 @@ int _errorNow() => isWindows
 /// call and the read can change it. A second call gives the same answer:
 /// "not now", or the socket is still broken.
 bool _odd({bool again = false}) {
-  int err = _errorNow();
+  int err = lastError();
   if (!again && !isWait(err)) return true;
   _saved = err;
   return false;
