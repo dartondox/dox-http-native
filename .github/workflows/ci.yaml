@@ -227,8 +227,7 @@ jobs:
 
   # The Dart engine of the client on each OS, with its library (libdox_client,
   # tool/build_native.sh). The library is built when a file of it changed, and
-  # is in the cache for the other runs. The Dart engine does not have HTTP/2
-  # yet, so http2_test.dart is out.
+  # is in the cache for the other runs.
   test-client-dart:
     needs: changes
     if: needs.changes.outputs.client == 'true'
@@ -285,11 +284,7 @@ jobs:
           DOX_ENGINE: dart
         run: |
           command -v openssl
-          files=()
-          for f in test/*_test.dart; do
-            [ "$f" = test/http2_test.dart ] || files+=("$f")
-          done
-          dart test --concurrency=1 "${files[@]}"
+          dart test --concurrency=1
 
   # HTTP/2 conformance: h2spec (strict) against a small Dart server with
   # `http2: true` (tool/h2spec_server.dart). All tests must pass but one:
