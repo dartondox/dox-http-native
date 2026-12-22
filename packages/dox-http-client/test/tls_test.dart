@@ -537,6 +537,20 @@ void main() {
       expect(server.requests, 0);
     });
 
+    test('starts with a message that fits in one packet', () async {
+      Completer<int> size = Completer<int>();
+      RawServer server = await RawServer.start((Peer peer) async {
+        List<int> head = (await peer.take(5))!;
+        size.complete(5 + head[3] * 256 + head[4]);
+        await peer.socket.close();
+      });
+      await expectLater(
+        make().get(url('a.test', server.port)),
+        failsWith(DoxHttpFailure.connectionClosed),
+      );
+      expect(await size.future, lessThan(1200));
+    });
+
     test('with a server that does not answer has the timeout', () async {
       RawServer server = await RawServer.start((Peer peer) async {
         await peer.take(1 << 20);

@@ -174,6 +174,10 @@ static SSL_CTX *NewContext(const uint8_t *pem, int64_t n) {
       SSL_SIGN_RSA_PSS_RSAE_SHA384,    SSL_SIGN_RSA_PKCS1_SHA384,
       SSL_SIGN_RSA_PSS_RSAE_SHA512,    SSL_SIGN_RSA_PKCS1_SHA512,
       SSL_SIGN_ED25519};
+  // No post-quantum key: with one the first message needs two packets, and
+  // some servers close the connection then.
+  static const uint16_t kGroups[] = {SSL_GROUP_X25519, SSL_GROUP_SECP256R1,
+                                     SSL_GROUP_SECP384R1};
   // TLS 1.3 has its own 3 ciphers
   ok = ok && SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) &&
        SSL_CTX_set_strict_cipher_list(
@@ -182,7 +186,9 @@ static SSL_CTX *NewContext(const uint8_t *pem, int64_t n) {
            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:"
            "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305") &&
        SSL_CTX_set_verify_algorithm_prefs(
-           ctx, kSignatures, sizeof(kSignatures) / sizeof(kSignatures[0]));
+           ctx, kSignatures, sizeof(kSignatures) / sizeof(kSignatures[0])) &&
+       SSL_CTX_set1_group_ids(ctx, kGroups,
+                              sizeof(kGroups) / sizeof(kGroups[0]));
   // 0 is success
   static const uint8_t kAlpn[] = "\x08http/1.1";
   ok = ok && SSL_CTX_set_alpn_protos(ctx, kAlpn, sizeof(kAlpn) - 1) == 0;
